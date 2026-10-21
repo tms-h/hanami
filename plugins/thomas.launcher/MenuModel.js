@@ -306,12 +306,25 @@ function leafIdFor(id) {
   return parts.length > 0 ? parts[parts.length - 1] : id
 }
 
+// Built once per entry object and kept on it (entries are rebuilt, never
+// edited, so the cache can't go stale): typing used to rebuild every name.
 function nameSearchText(entry) {
   if (!entry) return ""
+  if (entry._nameText !== undefined && entry._nameLabel === entry.label) return entry._nameText
   var aliases = []
   var values = Array.isArray(entry.aliases) ? entry.aliases : []
   for (var i = 0; i < values.length; i++) aliases.push(searchableToken(values[i]))
-  return [entry.label, searchableToken(leafIdFor(entry.id)), aliases.join(" ")].join(" ").toLowerCase()
+  var text = [entry.label, searchableToken(leafIdFor(entry.id)), aliases.join(" ")].join(" ").toLowerCase()
+  entry._nameText = text
+  entry._nameLabel = entry.label
+  entry._nameWords = null
+  return text
+}
+
+function nameWords(entry) {
+  var text = nameSearchText(entry)
+  if (!entry._nameWords) entry._nameWords = text.split(/[^a-z0-9]+/)
+  return entry._nameWords
 }
 
 function termInSearchWords(term, text) {
@@ -347,6 +360,69 @@ function matchesQuery(entry, query, visible) {
 
   return true
 }
+
+// Typo tolerance: does `term` sit within one edit (a missing, extra, wrong or
+// swapped letter) of the start of `word`? "spotfy" → spotify, "fierfox" →
+// firefox. Terms under 4 letters never get it: too many false friends.
+function nearPrefix(term, word) {
+  var n = term.length
+  var m = Math.min(word.length, n + 1)
+  if (m < n - 1) return false
+  var prev2 = null
+  var prev = []
+  for (var j = 0; j <= m; j++) prev[j] = j
+  for (var i = 1; i <= n; i++) {
+    var cur = [i]
+    var rowMin = i
+    var a = term.charCodeAt(i - 1)
+    for (j = 1; j <= m; j++) {
+      var b = word.charCodeAt(j - 1)
+      var v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a === b ? 0 : 1))
+      if (i > 1 && j > 1 && a === word.charCodeAt(j - 2) && term.charCodeAt(i - 2) === b) v = Math.min(v, prev2[j - 2] + 1)
+      cur[j] = v
+      if (v < rowMin) rowMin = v
+    }
+    if (rowMin > 1) return false
+    prev2 = prev
+    prev = cur
+  }
+  for (j = Math.max(0, n - 1); j <= m; j++) if (prev[j] <= 1) return true
+  return false
+}
+
+var FUZZY_MIN = 4
+
+// Every term matches the name as usual, or (4+ letters) is one typo away from
+// the start of one of its words. Only asked of entries that failed matchesQuery.
+function fuzzyMatches(entry, query, visible) {
+  if (!entry || entry.id === "root" || !visible) return false
+  var terms = String(query || "").toLowerCase().trim().split(/\s+/)
+  var nameText = nameSearchText(entry)
+  var words = null
+  var fuzzed = false
+  for (var i = 0; i < terms.length; i++) {
+    var t = terms[i]
+    if (!t || nameText.indexOf(t) >= 0) continue
+    if (t.length < FUZZY_MIN) return false
+    if (!words) words = nameWords(entry)
+    var hit = false
+    for (var w = 0; w < words.length && !hit; w++) {
+      // Cheap gate before the table: one of the first two letters must agree.
+      var word = words[w]
+      if (word.length < t.length - 1) continue
+      var w0 = word.charCodeAt(0), w1 = word.charCodeAt(1), t0 = t.charCodeAt(0), t1 = t.charCodeAt(1)
+      if (w0 !== t0 && w1 !== t1 && w0 !== t1 && w1 !== t0) continue
+      hit = nearPrefix(t, word)
+    }
+    if (!hit) return false
+    fuzzed = true
+  }
+  return fuzzed
+}
+
+// Below every real match (the weakest tier is 80): typos never outrank text
+// that matched, even with the full frecency boost (at most 9 000).
+var FUZZY_TIER = 95
 
 function searchScore(items, entry, query) {
   var needle = String(query || "").toLowerCase().trim()
@@ -500,6 +576,7 @@ function guardScript(items) {
 
 if (typeof module !== "undefined") {
   module.exports = {
+    nearPrefix: nearPrefix, fuzzyMatches: fuzzyMatches, FUZZY_TIER: FUZZY_TIER,
     guardReaders: GUARD_READERS,
     guardScript: guardScript,
     stripJsonc: stripJsonc,

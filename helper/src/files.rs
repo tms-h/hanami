@@ -4,6 +4,11 @@
 //!   files\t<seq>\t<query>   -> up to 40 lines "<seq>\t<mtime>\t<file|directory>\t<path>",
 //!                              then "<seq>\tEND"
 //!   reindex                 -> walk $HOME again in the background (no reply)
+//!   calc\t<seq>\t<query>    -> one line "<seq>\tCALC\t<json>", json empty when the
+//!                              query is not a currency/time/unit conversion
+//!                              (see convert.rs)
+//!   preview\t<seq>\t<path>  -> "<seq>\tPREVIEW\t<json>" (see preview.rs)
+//!   prefetch\t<path>        -> no reply; warms the preview cache
 //! Exits when stdin closes, so it dies with the shell that started it.
 //!
 //! Matching and ranking follow FileSearch.js in the launcher plugin: every query
@@ -296,8 +301,11 @@ pub fn serve() -> Result<(), Box<dyn std::error::Error>> {
         home,
     });
     start_walk(&shared);
+    crate::convert::warm();
     let stdin = std::io::stdin();
-    let mut out = BufWriter::new(std::io::stdout().lock());
+    // Shared with the preview workers, so whole lines never interleave.
+    let out: crate::preview::Out = Arc::new(Mutex::new(BufWriter::new(std::io::stdout())));
+    let previews = crate::preview::Worker::start(Arc::clone(&out));
     for line in stdin.lock().lines() {
         let line = line?;
         let mut parts = line.splitn(3, '\t');
@@ -317,6 +325,7 @@ pub fn serve() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     Arc::clone(idx.entries.as_ref().unwrap())
                 };
+                let mut out = out.lock().unwrap();
                 for i in query(&entries, q) {
                     let e = &entries.spans[i];
                     writeln!(out, "{seq}\t{}\t{}\t{}", e.mtime, if e.dir { "directory" } else { "file" }, entries.path(e))?;
@@ -325,7 +334,20 @@ pub fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 out.flush()?;
                 eprintln!("launcher-helper: query {q:?} in {} us", t0.elapsed().as_micros());
             }
+            Some("calc") => {
+                let seq = parts.next().unwrap_or("0");
+                let q = parts.next().unwrap_or("");
+                let r = crate::convert::convert(q).unwrap_or_default();
+                let mut o = out.lock().unwrap();
+                writeln!(o, "{seq}\tCALC\t{r}")?;
+                o.flush()?;
+            }
             Some("reindex") => start_walk(&shared),
+            Some("preview") => {
+                let seq = parts.next().unwrap_or("0");
+                previews.preview(seq, parts.next().unwrap_or(""));
+            }
+            Some("prefetch") => previews.prefetch(parts.next().unwrap_or("")),
             _ => {}
         }
     }

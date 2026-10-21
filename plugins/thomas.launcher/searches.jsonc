@@ -1,0 +1,29 @@
+// Built-in quick web searches: type the keyword, a space, then the query
+// ("yt lofi beats"). %s is replaced by the query.
+//
+// Don't edit this file: add or override searches in
+// ~/.config/omarchy/extensions/launcher-searches.jsonc (same format; reusing a
+// keyword replaces the built-in, "disabled": true hides it).
+{
+  "searches": [
+    { "keyword": "g",      "name": "Google",          "icon": "󰊭", "url": "https://www.google.com/search?q=%s" },
+    { "keyword": "yt",     "name": "YouTube",         "icon": "󰗃", "url": "https://www.youtube.com/results?search_query=%s" },
+    { "keyword": "gh",     "name": "GitHub",          "icon": "󰊤", "url": "https://github.com/search?q=%s&type=repositories" },
+    { "keyword": "aw",     "name": "Arch Wiki",       "icon": "󰣇", "url": "https://wiki.archlinux.org/index.php?search=%s" },
+    { "keyword": "db",     "name": "Danbooru",        "icon": "󰋩", "url": "https://danbooru.donmai.us/posts?tags=%s" },
+    { "keyword": "w",      "name": "Wikipedia",       "icon": "󰖬", "url": "https://en.wikipedia.org/w/index.php?search=%s", "aliases": ["wiki"] },
+    { "keyword": "maps",   "name": "Google Maps",     "icon": "󰍎", "url": "https://www.google.com/maps/search/%s" },
+    { "keyword": "img",    "name": "Google Images",   "icon": "󰋩", "url": "https://www.google.com/search?tbm=isch&q=%s" },
+    { "keyword": "tr",     "name": "Google Translate", "icon": "󰗊", "url": "https://translate.google.com/?sl=auto&tl=en&text=%s" },
+    { "keyword": "d",      "name": "DuckDuckGo",      "icon": "󰇥", "url": "https://duckduckgo.com/?q=%s" },
+    { "keyword": "crates", "name": "crates.io",       "icon": "󱘗", "url": "https://crates.io/search?q=%s" },
+    { "keyword": "rs",     "name": "docs.rs",         "icon": "󱘗", "url": "https://docs.rs/releases/search?query=%s" },
+    { "keyword": "aur",    "name": "AUR",             "icon": "󰣇", "url": "https://aur.archlinux.org/packages?K=%s" },
+    { "keyword": "pac",    "name": "Arch packages",   "icon": "󰏗", "url": "https://archlinux.org/packages/?q=%s" },
+    { "keyword": "npm",    "name": "npm",             "icon": "󰎙", "url": "https://www.npmjs.com/search?q=%s" },
+    { "keyword": "mdn",    "name": "MDN",             "icon": "󰖟", "url": "https://developer.mozilla.org/en-US/search?q=%s" },
+    { "keyword": "so",     "name": "Stack Overflow",  "icon": "󰓌", "url": "https://stackoverflow.com/search?q=%s" },
+    { "keyword": "r",      "name": "Reddit",          "icon": "󰑍", "url": "https://www.reddit.com/search/?q=%s" },
+    { "keyword": "ocaml",  "name": "OCaml packages",  "icon": "󰘧", "url": "https://ocaml.org/packages/search?q=%s" }
+  ]
+}

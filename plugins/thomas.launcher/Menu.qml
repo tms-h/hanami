@@ -150,10 +150,13 @@ Item {
   onOpenedChanged: if (opened) {
     // Who had the keyboard before the launcher took it (see handBackFocus).
     root.focusBefore = Hyprland.activeToplevel && Hyprland.activeToplevel.address ? String(Hyprland.activeToplevel.address) : ""
+    root.previewCache = ({})
+    root.prefetched = ({})
     focusProbe.running = true
   } else {
     if (!root.dmenuActive && root.applySerial !== root.requestSerial) root.handBackFocus()
     root.actionsOpen = false
+    root.askAboutContext = null
     deleteConfirmOpen = false
     deleteTarget = null
     // Spotlight-style memory: the next open shows this again, pre-selected.
@@ -242,7 +245,7 @@ Item {
   // Where Claude runs for inline answers and resumed chats: $HOME/Work when it
   // exists, else $HOME (the same place the ask and resume commands agree on).
   readonly property string agentCd: 'cd "$HOME/Work" 2>/dev/null || cd "$HOME"; '
-  readonly property string helperPath: Quickshell.env("HOME") + "/.local/bin/launcher-helper"
+  readonly property string helperPath: Quickshell.env("THOMAS_LAUNCHER_HELPER") || (Quickshell.env("HOME") + "/.local/bin/launcher-helper")
   // Ambient petals while the launcher is open (Ctrl+K cycles, saved):
   //   "card"   a soft ring around the card, fading out ~150 px from it
   //   "band"   drifting through the scenery band only
@@ -784,6 +787,54 @@ Item {
     return MenuModel.matchesQuery(entry, query, root.isVisible(entry))
   }
 
+  function fuzzyMatches(entry, query) {
+    return MenuModel.fuzzyMatches(entry, query, root.isVisible(entry))
+  }
+
+  // ---------------------------------------------------------------- nicknames
+  //
+  // Ctrl+K → "Set nickname…" on an app or menu row: typing exactly that
+  // nickname ("ff") puts the row first. nickname → Recents key, in state.
+  property var nicknames: ({})
+  function entryKey(entry) {
+    return Recents.keyFor({ kind: entry.kind, appId: entry.appId || "", itemId: entry.id, target: entry.target || "" })
+  }
+  function nicknamesFor(key) {
+    return Object.keys(root.nicknames).filter(function(n) { return root.nicknames[n] === key })
+  }
+  function setNickname(name, key) {
+    var map = Object.assign({}, root.nicknames)
+    if (key) map[name] = key
+    else delete map[name]
+    root.nicknames = map
+    root.saveState()
+  }
+  function nicknameList(row) {
+    var key = Recents.keyFor(row)
+    root.actionsParent = { items: root.actionsItems, title: root.actionsTitle, index: root.actionsIndex }
+    root.actionsTitle = "Nickname for " + row.label + " (type it)"
+    root.actionsItems = []
+    root.actionsInput = function(typed) {
+      var name = typed.trim().toLowerCase().replace(/\s+/g, "")
+      var items = []
+      if (name) {
+        var taken = root.nicknames[name] && root.nicknames[name] !== key
+        items.push({ icon: "󰏫", label: "Save nickname “" + name + "”", hint: taken ? "replaces another" : "↵", danger: false, keepOpen: false,
+          run: function() { root.setNickname(name, key); root.execArgs(["notify-send", "-t", "1500", "Nickname saved", name + " → " + row.label]) } })
+      } else {
+        items.push({ icon: "󰏫", label: "Type a nickname, e.g. " + (row.label.split(/\s+/).map(function(w) { return w.charAt(0) }).join("").toLowerCase() || "ff"),
+          hint: "", danger: false, keepOpen: true, run: function() { } })
+      }
+      root.nicknamesFor(key).forEach(function(n) {
+        items.push({ icon: "󰅖", label: "Remove nickname “" + n + "”", hint: "", danger: true, keepOpen: false, run: function() { root.setNickname(n, "") } })
+      })
+      return items
+    }
+    root.actionsFilter = ""
+    root.actionsIndex = 0
+    root.actionsSerial += 1
+  }
+
   function searchScore(entry, query) {
     return MenuModel.searchScore(root.items, entry, query)
   }
@@ -897,8 +948,15 @@ Item {
     root.searchDivider = false
     var fileQuery = root.fileQueryFor(query, active)
     root.requestFileSearch(fileQuery)
+    root.requestConvert(active === "root" && !root.askAboutContext ? query : "")
 
-    if (root.filesOnly(query)) {
+    var keywordSearch = active === "root" ? root.searchFor() : null
+    if (root.askAboutContext) {
+      rows = [root.askAboutRow(query)]
+    } else if (keywordSearch && !keywordSearch.target) {
+      // "yt " -- the site is chosen, the query not typed yet.
+      rows = [keywordSearch]
+    } else if (root.filesOnly(query)) {
       rows = root.fileRows(fileQuery, root.fileOnlyLimit)
     } else if (active === "clipboard") {
       rows = root.clipRows(query)
@@ -906,16 +964,23 @@ Item {
       var currentRows = []
       var drilldownRows = []
       var used = Recents.scoreMap(root.recents, Date.now())
+      var nickKey = root.nicknames[query.toLowerCase()] || ""
+      var fuzzyOk = query.length >= 4
 
       for (var i = 0; i < root.itemOrder.length; i++) {
         var entry = root.item(root.itemOrder[i])
         if (!entry || entry.id === "root") continue
         if (!root.isDescendantOf(entry.id, active)) continue
-        if (!root.matchesQuery(entry, query)) continue
+        var nick = nickKey !== "" && root.entryKey(entry) === nickKey && root.isVisible(entry)
+        var typo = false
+        if (!nick && !root.matchesQuery(entry, query)) {
+          if (!fuzzyOk || !root.fuzzyMatches(entry, query)) continue
+          typo = true
+        }
 
         var detail = root.parentPathFor(entry.id)
-        var row = root.displayRow(entry, detail, root.searchScore(entry, query))
-        row.score -= Recents.boost(used[Recents.keyFor(row)])
+        var row = root.displayRow(entry, detail, nick ? -1000000 : typo ? MenuModel.FUZZY_TIER * 1000 + entry.order : root.searchScore(entry, query))
+        if (!nick) row.score -= Recents.boost(used[Recents.keyFor(row)])
         // Something used before joins the top group even from a deeper menu,
         // so a frequent app outranks a menu entry it merely shares letters with.
         if (entry.parent === active || row.score < root.searchScore(entry, query)) currentRows.push(row)
@@ -940,7 +1005,14 @@ Item {
         for (var c = 0; c < currentRows.length; c++) if (!currentRows[c].section) currentRows[c].section = "matches"
         if (!root.searchDivider) for (var d2 = 0; d2 < drilldownRows.length; d2++) drilldownRows[d2].section = "matches"
       }
-      rows = root.instantRows(query).concat(windows, currentRows, active === "root" ? root.chatRows(query) : [], drilldownRows)
+      var hint = active === "root" && !keywordSearch ? root.keywordHintRow(query) : null
+      // A nickname is a promise: its row comes before everything else.
+      var nickRows = []
+      var pullNick = function(list) {
+        for (var n = list.length - 1; n >= 0; n--) if (list[n].score <= -1000000) { list[n].section = ""; nickRows.unshift(list.splice(n, 1)[0]) }
+      }
+      if (nickKey) { pullNick(currentRows); pullNick(drilldownRows) }
+      rows = nickRows.concat(root.instantRows(query), windows, currentRows, hint ? [hint] : [], active === "root" ? root.chatRows(query) : [], drilldownRows)
       var files = fileQuery ? root.fileRows(fileQuery, root.fileMixedLimit) : []
       if (rows.length > 0 && files.length > 0) {
         for (var f = 0; f < files.length; f++) files[f].section = "files"
@@ -981,6 +1053,7 @@ Item {
     // extra row costs list-model work on each keystroke.
     root.resultTotal = rows.length
     if (query && rows.length > root.searchRowLimit) rows = rows.slice(0, root.searchRowLimit)
+    if (root.filesOnly(query)) for (var pf = 0; pf < Math.min(rows.length, 6); pf++) root.prefetchPreview(rows[pf].target)
     if (root.syncRows(rows)) layoutSerial += 1
 
     if (displayModel.count === 0) selectedIndex = 0
@@ -1014,6 +1087,128 @@ Item {
     row.target = query
     return row
   }
+
+  // ------------------------------------------------------ quick web searches
+  //
+  // A keyword, a space, then the query ("yt lofi beats") searches that site.
+  // Built-ins live in searches.jsonc next to this file; the user's own, and
+  // overrides by keyword, in launcher-searches.jsonc (made on first run).
+  readonly property string userSearchesPath: Quickshell.env("THOMAS_LAUNCHER_SEARCHES")
+    || (Quickshell.env("HOME") + "/.config/omarchy/extensions/launcher-searches.jsonc")
+  property var defaultSearches: []
+  property var userSearches: []
+  readonly property var searchKeywords: {
+    var map = ({})
+    var add = function(list) {
+      for (var i = 0; i < list.length; i++) {
+        var s = list[i]
+        if (!s || !s.keyword) continue
+        var keys = [s.keyword].concat(Array.isArray(s.aliases) ? s.aliases : [])
+        for (var k = 0; k < keys.length; k++) {
+          var key = String(keys[k]).toLowerCase()
+          if (s.disabled || !s.url) delete map[key]
+          else map[key] = { keyword: String(s.keyword), name: String(s.name || s.keyword), icon: String(s.icon || "󰖟"), url: String(s.url) }
+        }
+      }
+    }
+    add(root.defaultSearches)
+    add(root.userSearches)
+    return map
+  }
+  function parseSearches(raw) {
+    try {
+      var d = JSON.parse(root.stripJsonc(raw))
+      return Array.isArray(d) ? d : (d && Array.isArray(d.searches) ? d.searches : [])
+    } catch (e) {
+      console.warn("launcher: can't read searches:", e)
+      return []
+    }
+  }
+  readonly property string userSearchesTemplate: '// Your quick web searches for the launcher: type the keyword, a space, then\n'
+    + '// the query. %s is replaced by the query. Reusing a built-in keyword replaces\n'
+    + '// it, and "disabled": true hides one. Keep comments on their own lines.\n'
+    + '//\n'
+    + '// Built-ins: ' + root.builtinKeywords() + '\n'
+    + '{\n  "searches": [\n'
+    + '    // { "keyword": "rt", "name": "Rotten Tomatoes", "icon": "󰿎", "url": "https://www.rottentomatoes.com/search?search=%s" },\n'
+    + '    // { "keyword": "db", "disabled": true }\n'
+    + '  ]\n}\n'
+  function builtinKeywords() {
+    return root.defaultSearches.map(function(s) { return s.keyword + " (" + s.name + ")" }).join(", ")
+  }
+  function ensureUserSearches(thenEdit) {
+    root.execArgs(["bash", "-c", 'mkdir -p "$(dirname "$1")" && { [ -e "$1" ] || printf "%s" "$2" > "$1"; }' + (thenEdit ? ' && exec omarchy-launch-editor "$1"' : ''),
+      "_", root.userSearchesPath, root.userSearchesTemplate])
+    // A file that did not exist has no watch yet: load it once it does.
+    if (root.userSearchesMissing) userSearchesSeeded.restart()
+  }
+  Timer { id: userSearchesSeeded; interval: 600; onTriggered: userSearchesFile.reload() }
+  function siteOf(url) {
+    var m = /^[a-z]+:\/\/(?:www\.)?([^\/?#]+)/i.exec(url)
+    return m ? m[1] : url
+  }
+  // The search row for "keyword query", or null. Reads the untrimmed text so
+  // "yt " (keyword and a space, nothing yet) already shows which site it is.
+  function searchFor() {
+    var raw = root.filterText.replace(/^\s+/, "")
+    var sp = raw.search(/\s/)
+    if (sp <= 0) return null
+    var s = root.searchKeywords[raw.slice(0, sp).toLowerCase()]
+    if (!s) return null
+    var q = raw.slice(sp + 1).trim()
+    var site = root.siteOf(s.url)
+    var row = root.instantRow("search", s.icon, q ? q : "Search " + s.name, q ? "Search " + s.name + " · " + site : "type your search · ↵ opens " + site, "")
+    row.itemId = "search." + s.keyword
+    row.target = q
+    row.action = q ? s.url.replace(/%s/g, encodeURIComponent(q)) : s.url.replace(/^([a-z]+:\/\/[^\/?#]+).*$/i, "$1")
+    return row
+  }
+  // Typing just a keyword ("yt") offers its search below the matches; Enter
+  // fills in "yt " so the query can follow.
+  function keywordHintRow(query) {
+    var s = root.searchKeywords[query.toLowerCase()]
+    if (!s || /\s/.test(query)) return null
+    var row = root.instantRow("search", s.icon, "Search " + s.name + "…", s.keyword + " + space · " + root.siteOf(s.url), "")
+    row.itemId = "search." + s.keyword
+    row.target = ""
+    row.action = "fill:" + s.keyword + " "
+    return row
+  }
+  function runSearch(row) {
+    if (String(row.action).indexOf("fill:") === 0) {
+      queryInput.text = String(row.action).slice(5)
+      return
+    }
+    root.leave()
+    root.execArgs(["xdg-open", row.action])
+  }
+  FileView {
+    id: defaultSearchesFile
+    path: root.pluginDir + "/searches.jsonc"
+    watchChanges: true
+    printErrors: false
+    onLoaded: {
+      root.defaultSearches = root.parseSearches(text())
+      if (root.userSearchesMissing) root.ensureUserSearches(false)
+    }
+    onFileChanged: reload()
+  }
+  // The user's file is made once, with the built-in keywords listed in it.
+  property bool userSearchesMissing: false
+  FileView {
+    id: userSearchesFile
+    path: root.userSearchesPath
+    watchChanges: true
+    printErrors: false
+    onLoaded: { root.userSearchesMissing = false; root.userSearches = root.parseSearches(text()) }
+    onLoadFailed: {
+      root.userSearches = []
+      root.userSearchesMissing = true
+      if (root.defaultSearches.length) root.ensureUserSearches(false)
+    }
+    onFileChanged: reload()
+  }
+  onSearchKeywordsChanged: if (root.opened && !root.answerOpen) root.rebuildDisplay()
 
   // ---------------------------------------------------------- open windows
   property var appsByKey: ({})
@@ -1081,11 +1276,14 @@ Item {
 
   function instantRows(query) {
     var rows = []
+    var search = root.activeMenu === "root" ? root.searchFor() : null
+    if (search) return [search]
     if (/\?$/.test(query) && query.replace(/\?+$/, "").trim().length > 0) {
       rows.push(root.askRow(query))
       return rows
     }
     var calc = Calc.evaluate(query)
+    if (!calc && root.convertResult && root.looksLikeConversion(query)) rows.push(root.convertRow())
     if (calc) {
       rows.push(root.instantRow("calc", "󰃬", calc.display, calc.expression + "  =",
         "printf %s " + Util.shellQuote(calc.copy) + " | wl-copy && notify-send -t 2000 'Copied' " + Util.shellQuote(calc.copy)))
@@ -1112,7 +1310,9 @@ Item {
   function fileQueryFor(query, active) {
     if (root.filesOnly(query)) return query.slice(1).trim()
     if (active !== "root" || query.length < 2) return ""
-    if (/\?$/.test(query) || Calc.evaluate(query)) return ""
+    if (/\?$/.test(query) || Calc.evaluate(query) || root.searchFor()) return ""
+    // A conversion with a number ("100 aud in hkd") or a clock question is not a file.
+    if (/^(time|now)\s/i.test(query) || (/\d/.test(query) && root.looksLikeConversion(query))) return ""
     return query
   }
 
@@ -1134,14 +1334,50 @@ Item {
     stdout: SplitParser {
       onRead: function(line) {
         var tab = line.indexOf("\t")
-        if (Number(line.slice(0, tab)) !== root.fileSeq) return
+        var seq = Number(line.slice(0, tab))
         var rest = line.slice(tab + 1)
+        if (rest.indexOf("CALC\t") === 0) { root.convertReply(seq, rest.slice(5)); return }
+        if (rest.indexOf("PREVIEW\t") === 0) { root.previewReply(seq, rest.slice(8)); return }
+        if (seq !== root.fileSeq) return
         if (rest !== "END") { root.fileIncoming.push(rest); return }
         root.fileEntries = root.fileIncoming.map(FileSearch.parseLine).filter(function(e) { return e })
         root.fileIncoming = []
         if (root.opened && !root.answerOpen) root.rebuildDisplay()
       }
     }
+  }
+
+  // ------------------------------------------------------------ conversions
+  //
+  // "100 aud in hkd", "9am perth in hong kong", "time in tokyo", "5 km in mi":
+  // parsed and converted by the helper (convert.rs) in microseconds; rates are
+  // cached for a day. The last answer stays up until the next one lands, so
+  // the row never blinks while typing.
+  property int convertSeq: 0
+  property string convertQuery: ""
+  property var convertResult: null      // { kind, display, copy, detail }
+  function looksLikeConversion(q) {
+    return /^(time|now)\s/i.test(q) || /\s(in|to|as)\s/i.test(q)
+  }
+  function requestConvert(query) {
+    if (query === root.convertQuery) return
+    root.convertQuery = query
+    if (!query || !root.looksLikeConversion(query) || !fileHelper.running) { root.convertResult = null; return }
+    root.convertSeq += 1
+    fileHelper.write("calc\t" + root.convertSeq + "\t" + query.replace(/[\t\n]/g, " ") + "\n")
+  }
+  function convertReply(seq, json) {
+    if (seq !== root.convertSeq) return
+    var r = null
+    try { r = json ? JSON.parse(json) : null } catch (e) { r = null }
+    root.convertResult = r
+    if (root.opened && !root.answerOpen) root.rebuildDisplay()
+  }
+  function convertRow() {
+    var r = root.convertResult
+    var icons = { currency: "󰇁", time: "󰥔", unit: "󰑭" }
+    return root.instantRow("calc", icons[r.kind] || "󰃬", r.display, r.detail,
+      "printf %s " + Util.shellQuote(r.copy) + " | wl-copy && notify-send -t 2000 'Copied' " + Util.shellQuote(r.copy))
   }
 
   function startFileSearch() {
@@ -1262,9 +1498,16 @@ Item {
     mono: root.fontFamily
   })
 
-  function startAsk(question) {
+  function startAsk(question, context, instruction) {
     question = String(question || "").trim()
     if (!question || askProc.running) return
+    // "Ask about it…" on the clipboard: the typed question carries it along.
+    if (!context && root.askAboutContext) {
+      context = root.askAboutContext
+      instruction = question
+      question = question + "  · about " + root.contextName(context)
+    }
+    root.askAboutContext = null
     var resume = root.answerOpen && root.askSessionId ? root.askSessionId : ""
     if (!root.answerOpen) { askTurns.clear(); root.askSessionId = "" }
 
@@ -1280,14 +1523,14 @@ Item {
     var args = ["bash", "-lc", 'cd "$HOME/Work" 2>/dev/null || cd "$HOME"; exec claude "$@"', "claude-ask",
       "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
       "--strict-mcp-config",
-      "--tools", "WebSearch", "WebFetch",
-      "--allowedTools", "WebSearch", "WebFetch",
-      "--append-system-prompt", root.askSystemPrompt]
+      "--tools", "WebSearch", "WebFetch"].concat(context && context.image ? ["Read"] : [], [
+      "--allowedTools", "WebSearch", "WebFetch"], context && context.image ? ["Read"] : [], [
+      "--append-system-prompt", root.askSystemPrompt])
     if (resume) args = args.concat(["--resume", resume])
     if (root.askModel) args = args.concat(["--model", root.askModel])
     if (root.askEffort) args = args.concat(["--effort", root.askEffort])
     askProc.stderrText = ""
-    askProc.command = args.concat(["--", question])
+    askProc.command = args.concat(["--", root.contextPrompt(instruction || question, context)])
     askProc.running = true
     Qt.callLater(function() { queryInput.forceActiveFocus() })
   }
@@ -1397,6 +1640,7 @@ Item {
       recents: root.recents,
       backdrop: root.backdropChoice,
       petals: root.petalMode,
+      nicknames: root.nicknames,
       position: { x: root.dragOffsetX, y: root.dragOffsetY }
     }) + "\n")
   }
@@ -1408,6 +1652,7 @@ Item {
     root.askHistory = Array.isArray(st.history) ? st.history : []
     root.recents = Array.isArray(st.recents) ? st.recents : []
     root.backdropChoice = String(st.backdrop || "")
+    root.nicknames = st.nicknames && typeof st.nicknames === "object" && !Array.isArray(st.nicknames) ? st.nicknames : ({})
     root.petalMode = st.petals === false ? "off" : (root.petalModes.indexOf(st.petals) >= 0 ? st.petals : "card")
     root.dragOffsetX = Number((st.position && st.position.x) || 0)
     root.dragOffsetY = Number((st.position && st.position.y) || 0)
@@ -1465,7 +1710,7 @@ Item {
   readonly property int clipLimit: 200
 
   FileView {
-    path: Quickshell.env("HOME") + "/.local/state/omarchy/clipboard-history.json"
+    path: Quickshell.env("THOMAS_LAUNCHER_CLIPS") || (Quickshell.env("HOME") + "/.local/state/omarchy/clipboard-history.json")
     watchChanges: true
     printErrors: false
     onFileChanged: reload()
@@ -1488,6 +1733,7 @@ Item {
     var order = root.itemOrder.slice()
     var at = order.indexOf("apps")
     order.splice(at >= 0 ? at + 1 : order.length, 0, "clipboard")
+    root.addClipAskItems(items, order)
     root.items = items
     root.itemOrder = order
   }
@@ -1538,6 +1784,85 @@ Item {
     }
   }
 
+  // ---------------------------------------------------- Claude on the clipboard
+  //
+  // Explain / fix grammar / translate / summarise / ask about what was copied,
+  // answered in the inline answer view. The question shown is short; the
+  // clipboard goes along as hidden context (an image as a file Claude reads).
+  readonly property var clipAskModes: [
+    { id: "explain", icon: "󰋗", label: "Explain", image: true,
+      prompt: "Explain this clearly and briefly." },
+    { id: "grammar", icon: "󰓆", label: "Fix grammar",
+      prompt: "Fix the grammar, spelling and punctuation of this text, keeping its meaning, tone and formatting. Reply with only the corrected text, no preamble." },
+    { id: "translate", icon: "󰗊", label: "Translate to English",
+      prompt: "Translate this into natural English. Reply with only the translation, no preamble." },
+    { id: "summarise", icon: "󰦨", label: "Summarise",
+      prompt: "Summarise this in a few short bullet points." },
+    { id: "ask", icon: "󰚩", label: "Ask about it…", prompt: "" }
+  ]
+  property var askAboutContext: null   // { text | image, label } while "Ask about it…" waits for a question
+  function clipContext(e) {
+    if (!e) return null
+    if (e.type === "image") return e.path ? { image: String(e.path), label: "the copied image" } : null
+    var t = String(e.text || "")
+    if (!t.trim()) return null
+    return { text: t.length > 20000 ? t.slice(0, 20000) + "\n…(cut)" : t, label: root.clipLabel(t) }
+  }
+  function contextName(ctx) {
+    if (ctx.image) return "the copied image"
+    return "“" + (ctx.label.length > 60 ? ctx.label.slice(0, 60) + "…" : ctx.label) + "”"
+  }
+  function contextPrompt(question, ctx) {
+    if (!ctx) return question
+    if (ctx.image) return question + "\n\nThe user copied an image to the clipboard; it is saved at " + ctx.image + ". Read that file to see it."
+    return question + "\n\nThe user's clipboard:\n<clipboard>\n" + ctx.text + "\n</clipboard>"
+  }
+  // Image clipboards only get Explain (Claude reads the picture).
+  function clipModesFor(ctx) {
+    return root.clipAskModes.filter(function(m) { return !ctx.image || m.image })
+  }
+  // Runs one mode on a history entry (default: the newest copy).
+  function askClipboard(modeId, entry) {
+    var ctx = root.clipContext(entry || root.clipHistory[0])
+    var mode = root.clipAskModes.filter(function(m) { return m.id === modeId })[0]
+    if (!mode) return
+    if (!ctx || (ctx.image && !mode.image)) {
+      root.execArgs(["notify-send", "-t", "2000", ctx ? "Claude can only explain a copied image" : "The clipboard is empty"])
+      return
+    }
+    if (mode.id === "ask") {
+      root.askAboutContext = ctx
+      if (root.activeMenu !== "root") root.setActiveMenu("root", false)
+      root.setFilter("")
+      return
+    }
+    root.startAsk(mode.label.replace(/…$/, "") + " " + root.contextName(ctx), ctx, mode.prompt)
+  }
+  // The one row while "Ask about it…" waits: Enter or Tab asks.
+  function askAboutRow(query) {
+    var row = root.instantRow("ask", "󰚩", query || "Ask about the clipboard…",
+      "about " + root.contextName(root.askAboutContext) + (query ? "" : " · type a question, Esc cancels"), "")
+    row.itemId = "instant.askabout"
+    return row
+  }
+  // Searchable commands ("explain clipboard"), filed under Clipboard History.
+  function addClipAskItems(items, order) {
+    var names = { explain: "Explain clipboard", grammar: "Fix grammar of clipboard", translate: "Translate clipboard to English",
+      summarise: "Summarise clipboard", ask: "Ask Claude about clipboard" }
+    var at = order.indexOf("clipboard") + 1
+    for (var i = 0; i < root.clipAskModes.length; i++) {
+      var m = root.clipAskModes[i]
+      var id = "clipboard.claude-" + m.id
+      if (items[id]) continue
+      items[id] = {
+        id: id, parent: "clipboard", kind: "action", icon: m.icon, iconFont: "", label: names[m.id],
+        title: names[m.id], target: "", description: "Claude, on what you copied", action: "@clip:" + m.id,
+        provider: "", aliases: ["claude", "ai", "clip", "copied"], when: "", checked: "", order: i + 1
+      }
+      order.splice(at + i, 0, id)
+    }
+  }
+
   // ------------------------------------------------------------ file preview
   //
   // In file search ("/…") the card widens into a split: results on the left,
@@ -1571,8 +1896,73 @@ Item {
       return
     }
     var cached = root.previewCache[root.previewPath]
-    if (cached) { root.preview = cached; return }
-    previewDelay.restart()
+    if (cached) root.preview = cached
+    else if (fileHelper.running) root.requestPreview(root.previewPath)
+    else previewDelay.restart()
+    // Warm the rows around the cursor, so arrowing on stays instant.
+    for (var d = -2; d <= 3; d++) if (d !== 0) root.prefetchPreview(root.previewPathFor(root.selectedIndex + d, root.layoutSerial))
+  }
+
+  // Rich previews come from the helper (preview.rs): highlighted code, first
+  // PDF page, video frame and length, folder listing, image size. It answers
+  // the newest request first and keeps its own cache; this one makes revisits
+  // free. Both start empty on every open, so edited files show fresh.
+  property int previewSeq: 0
+  property var prefetched: ({})
+  function helperSafe(path) { return path && !/[\t\n]/.test(path) }
+  function requestPreview(path) {
+    if (!root.helperSafe(path)) return
+    root.previewSeq += 1
+    fileHelper.write("preview\t" + root.previewSeq + "\t" + path + "\n")
+  }
+  function prefetchPreview(path) {
+    if (!path || path.indexOf("clip:") === 0 || !root.helperSafe(path) || !fileHelper.running) return
+    if (root.previewCache[path] || root.prefetched[path]) return
+    root.prefetched[path] = true
+    fileHelper.write("prefetch\t" + path + "\n")
+  }
+  function previewReply(seq, json) {
+    var d = null
+    try { d = JSON.parse(json) } catch (e) { return }
+    if (!d || !d.path) return
+    var info = {
+      path: d.path, ok: d.kind !== "missing", kind: String(d.kind || ""), size: Number(d.size) || 0, mtime: Number(d.mtime) || 0,
+      isDir: d.kind === "dir", mime: String(d.mime || ""), text: String(d.text || ""), html: String(d.html || ""),
+      lang: String(d.lang || ""), lines: Number(d.lines) || 0, truncated: !!d.truncated, thumb: String(d.thumb || ""),
+      width: Number(d.width) || 0, height: Number(d.height) || 0, duration: Number(d.duration) || 0, pages: Number(d.pages) || 0,
+      entries: Array.isArray(d.entries) ? d.entries : [], items: d.kind === "dir" ? Number(d.total) || 0 : -1
+    }
+    if (!info.isDir) {
+      var cache = root.previewCache
+      cache[info.path] = info
+      root.previewCache = cache
+    }
+    if (info.path === root.previewPath) root.preview = info
+  }
+  function clockText(seconds) {
+    var s = Math.round(seconds)
+    var h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, r = s % 60
+    return (h > 0 ? h + ":" + (m < 10 ? "0" : "") : "") + m + ":" + (r < 10 ? "0" : "") + r
+  }
+  // The one line under Type that says what is inside.
+  function previewDetail(i) {
+    if (!i) return ""
+    switch (i.kind) {
+    case "image": return i.width ? i.width + " × " + i.height + " px" : ""
+    case "video": return (i.width ? i.width + " × " + i.height + "  ·  " : "") + (i.duration ? root.clockText(i.duration) : "")
+    case "audio": return i.duration ? root.clockText(i.duration) : ""
+    case "pdf": return i.pages ? i.pages + (i.pages === 1 ? " page" : " pages") : ""
+    case "code": case "text": case "markdown": return i.lines ? i.lines + (i.lines === 1 ? " line" : " lines") : ""
+    case "dir": return i.items >= 0 ? i.items + (i.items === 1 ? " item" : " items") : ""
+    default: return ""
+    }
+  }
+  function dirListing(i) {
+    var lines = i.entries.slice(0, 40).map(function(e) {
+      return FileSearch.icon({ name: e.name, dir: !!e.dir }) + "  " + e.name + (e.dir ? "/" : "")
+    })
+    if (i.items > lines.length) lines.push("… " + (i.items - lines.length) + " more")
+    return lines.length ? lines.join("\n") : "Empty folder"
   }
 
   Timer {
@@ -1646,9 +2036,11 @@ Item {
   property var actionsItems: []
   property var actionsParent: null      // the first list, while a sub-list shows
   property string actionsFilter: ""
+  property var actionsInput: null       // typed text → items, while a list asks for input (nickname)
   property int actionsIndex: 0
   property int actionsSerial: 0
   readonly property var actionsShown: {
+    if (root.actionsInput) return root.actionsInput(root.actionsFilter)
     var q = root.actionsFilter.trim().toLowerCase()
     if (!q) return root.actionsItems
     return root.actionsItems.filter(function(a) { return a.label.toLowerCase().indexOf(q) >= 0 })
@@ -1701,6 +2093,7 @@ Item {
       }, "", { danger: true })
     } else if (row.kind === "app") {
       add("󰏌", "Launch", function() { root.activateRow(row) }, "↵")
+      add("󰏫", "Set nickname…", function() { root.nicknameList(row) }, root.nicknamesFor(Recents.keyFor(row)).join(", "), { keepOpen: true })
       add("󰆏", "Copy name", function() { root.copyText(row.label, "Copied name") })
       add("󰩹", "Uninstall…", function() {
         root.deleteTarget = { appId: row.appId, label: row.label }
@@ -1731,12 +2124,22 @@ Item {
         root.leave()
         root.execArgs([root.omarchyPath + "/bin/omarchy-clipboard-open", "--history-index", row.target])
       })
+      var clipCtx = root.clipContext(root.clipEntry(row))
+      if (clipCtx) root.clipModesFor(clipCtx).forEach(function(m) {
+        add(m.icon, "Claude: " + m.label, function() { root.askClipboard(m.id, root.clipEntry(row)) })
+      })
     } else if (row.kind === "window") {
       add("󰖯", "Switch to window", function() { root.focusWindow(row.target) }, "↵")
       add("󰆏", "Copy title", function() { root.copyText(row.label, "Copied title") })
+    } else if (row.kind === "search") {
+      add(row.icon, String(row.action).indexOf("fill:") === 0 ? "Type a search" : "Search", function() { root.activateRow(row) }, "↵")
+      if (row.target) add("󰆏", "Copy link", function() { root.copyText(row.action, "Copied link") })
+      if (row.target) add("󰚩", "Ask Claude instead", function() { root.startAsk(row.target) })
+      add("󰏫", "Edit search keywords", function() { root.leave(); root.ensureUserSearches(true) })
     } else if (row.kind === "web") {
       add("󰖟", "Search the web", function() { root.activateRow(row) }, "↵")
       add("󰚩", "Ask Claude instead", function() { root.startAsk(row.target) })
+      add("󰏫", "Edit search keywords", function() { root.leave(); root.ensureUserSearches(true) })
     } else if (row.kind === "calc") {
       add("󰆏", "Copy answer", function() { root.activateRow(row) }, "↵")
       add("󰆏", "Copy sum", function() { root.copyText(row.detail.replace(/\s*=\s*$/, ""), "Copied sum") })
@@ -1750,9 +2153,11 @@ Item {
       })
     } else if (row.kind === "menu" || row.kind === "link") {
       add("󰏌", "Open", function() { root.activateRow(row) }, "↵")
+      add("󰏫", "Set nickname…", function() { root.nicknameList(row) }, root.nicknamesFor(Recents.keyFor(row)).join(", "), { keepOpen: true })
     } else if (row.kind === "action") {
       add("󰐊", "Run", function() { root.activateRow(row) }, "↵")
-      if (row.action) add("󰆏", "Copy command", function() { root.copyText(row.action, "Copied command") })
+      add("󰏫", "Set nickname…", function() { root.nicknameList(row) }, root.nicknamesFor(Recents.keyFor(row)).join(", "), { keepOpen: true })
+      if (row.action && row.action.charAt(0) !== "@") add("󰆏", "Copy command", function() { root.copyText(row.action, "Copied command") })
     }
     if (root.isRecent(row)) add("󰅖", "Remove from Recent", function() { root.forgetRecent(row) })
     // On the empty query the card itself is the subject: its backdrop.
@@ -1815,12 +2220,14 @@ Item {
 
   function closeActions() {
     root.actionsOpen = false
+    root.actionsInput = null
     root.actionsFilter = ""
     openWithProc.running = false
   }
 
   function actionsBack() {
     if (!root.actionsParent) return false
+    root.actionsInput = null
     root.actionsItems = root.actionsParent.items
     root.actionsTitle = root.actionsParent.title
     root.actionsIndex = root.actionsParent.index
@@ -2137,6 +2544,10 @@ Item {
 
     var row = displayModel.get(index)
     root.recordRecent(row)
+    if (String(row.action).indexOf("@clip:") === 0) {
+      root.askClipboard(String(row.action).slice(6), null)
+      return
+    }
     if (row.kind === "ask") {
       root.startAsk(root.filterText)
       return
@@ -2155,6 +2566,10 @@ Item {
     }
     if (row.kind === "window") {
       root.focusWindow(row.target)
+      return
+    }
+    if (row.kind === "search") {
+      root.runSearch(row)
       return
     }
     if (row.kind === "web") {
@@ -2882,6 +3297,7 @@ Item {
             event.accepted = true
           } else if (event.key === Qt.Key_Escape) {
             if (root.filterText) root.setFilter("")
+            else if (root.askAboutContext) { root.askAboutContext = null; root.rebuildDisplay() }
             else root.cancel()
             event.accepted = true
           } else if ((event.key === Qt.Key_Backspace || event.key === Qt.Key_Left) && !root.filterText) {
@@ -3351,6 +3767,10 @@ Item {
             readonly property bool isClip: path.indexOf("clip:") === 0
             readonly property string imagePath: isClip ? (info && info.imagePath ? info.imagePath : "") : (root.isImagePath(path) ? path : "")
             readonly property bool isImage: imagePath.length > 0
+            readonly property string kind: info && !isClip ? info.kind || "" : ""
+            readonly property bool isTextKind: kind === "code" || kind === "text" || kind === "markdown" || kind === "dir"
+            readonly property string picture: isImage ? root.fileUri(imagePath) : info && info.thumb ? root.fileUri(info.thumb)
+              : kind === "binary" ? "file://" + root.thumbnailFor(path) : ""   // office files etc.: Nautilus' thumbnail if any
             property real t: 0
             onPathChanged: { t = 0; previewIn.restart() }
             NumberAnimation { id: previewIn; target: previewPane; property: "t"; to: 1; duration: Motion.inMs; easing.type: Easing.BezierSpline; easing.bezierCurve: Motion.flow }
@@ -3375,7 +3795,8 @@ Item {
               Rectangle {
                 id: previewArt
                 width: parent.width
-                height: Math.round(parent.height * (previewPane.isClip ? 0.74 : 0.5))
+                // Whatever the details below leave, so they never slide under the footer.
+                height: Math.max(Style.space(96), Math.round(parent.height - previewMeta.implicitHeight - Style.space(12) - Style.space(10)))
                 radius: Math.max(0, root.cornerRadius - Style.space(2))
                 color: root.answerColors.codeBg
                 clip: true
@@ -3385,9 +3806,7 @@ Item {
                   anchors.fill: parent
                   anchors.margins: Style.space(6)
                   visible: status === Image.Ready
-                  source: !previewPane.path || (previewPane.info && previewPane.info.isDir) ? ""
-                    : previewPane.isImage ? root.fileUri(previewPane.imagePath)
-                    : previewPane.isClip ? "" : "file://" + root.thumbnailFor(previewPane.path)
+                  source: previewPane.picture
                   sourceSize.width: width * Screen.devicePixelRatio
                   sourceSize.height: height * Screen.devicePixelRatio
                   fillMode: Image.PreserveAspectFit
@@ -3396,13 +3815,33 @@ Item {
                   smooth: true
                 }
 
+                // Code in theme colours, Markdown rendered like an answer.
+                Text {
+                  id: previewRich
+                  readonly property string rich: !previewPane.info ? ""
+                    : previewPane.kind === "code" ? previewPane.info.html
+                    : previewPane.kind === "markdown" ? Markdown.toHtml(previewPane.info.text.replace(/!\[([^\]]*)\]\([^)]*\)/g, "*[image: $1]*"), root.answerColors) : ""
+                  visible: !previewImage.visible && rich.length > 0
+                  anchors.fill: parent
+                  anchors.margins: Style.space(10)
+                  textFormat: Text.RichText
+                  text: rich
+                  color: root.foreground
+                  font.family: previewPane.kind === "markdown" ? root.answerFont : root.fontFamily
+                  font.pixelSize: previewPane.kind === "markdown" ? Style.font.bodySmall : Style.font.caption
+                  wrapMode: previewPane.kind === "markdown" ? Text.Wrap : Text.NoWrap
+                  clip: true
+                }
+
                 Text {
                   id: previewText
-                  visible: !previewImage.visible && !!previewPane.info && previewPane.info.text.length > 0
+                  readonly property string plain: !previewPane.info ? ""
+                    : previewPane.kind === "dir" ? root.dirListing(previewPane.info) : previewPane.info.text
+                  visible: !previewImage.visible && !previewRich.visible && plain.length > 0
                   anchors.fill: parent
                   anchors.margins: Style.space(10)
                   textFormat: Text.PlainText
-                  text: previewPane.info ? previewPane.info.text : ""
+                  text: plain
                   color: root.foreground
                   opacity: 0.8
                   font.family: root.fontFamily
@@ -3412,8 +3851,29 @@ Item {
                   clip: true
                 }
 
+                // Video length on the frame, like a player's badge.
                 Rectangle {
-                  visible: previewText.visible
+                  visible: previewImage.visible && previewPane.kind === "video" && !!previewPane.info && previewPane.info.duration > 0
+                  anchors.right: parent.right
+                  anchors.bottom: parent.bottom
+                  anchors.margins: Style.space(12)
+                  width: durationText.implicitWidth + Style.space(12)
+                  height: durationText.implicitHeight + Style.space(4)
+                  radius: height / 2
+                  color: Util.alpha(root.answerColors.codeBg, 0.85)
+                  Text {
+                    id: durationText
+                    anchors.centerIn: parent
+                    textFormat: Text.PlainText
+                    text: previewPane.info ? "󰐊 " + root.clockText(previewPane.info.duration) : ""
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+                }
+
+                Rectangle {
+                  visible: previewText.visible || previewRich.visible
                   anchors.left: parent.left
                   anchors.right: parent.right
                   anchors.bottom: parent.bottom
@@ -3425,7 +3885,7 @@ Item {
                 }
 
                 Text {
-                  visible: !previewImage.visible && !previewText.visible
+                  visible: !previewImage.visible && !previewText.visible && !previewRich.visible
                   anchors.centerIn: parent
                   textFormat: Text.PlainText
                   text: previewPane.info && previewPane.info.isDir ? "󰉋" : FileSearch.icon({ name: previewPane.path, dir: false })
@@ -3437,6 +3897,7 @@ Item {
               }
 
               Column {
+                id: previewMeta
                 anchors.top: previewArt.bottom
                 anchors.topMargin: Style.space(12)
                 width: parent.width
@@ -3465,8 +3926,11 @@ Item {
                     var rows = [["Where", FileSearch.location(previewPane.path, Quickshell.env("HOME"))]]
                     if (!i) return rows
                     if (!i.ok) return rows.concat([["", "Can't read this file"]])
-                    rows.push(["Type", i.isDir ? "Folder" : (i.mime || "Unknown")])
-                    rows.push(i.isDir ? ["Items", i.items >= 0 ? String(i.items) : "—"] : ["Size", root.humanSize(i.size)])
+                    rows.push(["Type", i.isDir ? "Folder" : (i.lang || i.mime || "Unknown")])
+                    var inside = root.previewDetail(i)
+                    if (inside) rows.push([i.isDir ? "Items" : i.kind === "image" ? "Size" : i.kind === "pdf" ? "Pages" : i.kind === "video" ? "Video" : i.kind === "audio" ? "Length" : "Lines",
+                      i.isDir ? String(i.items) : inside])
+                    if (!i.isDir) rows.push([i.kind === "image" ? "File" : "Size", root.humanSize(i.size)])
                     rows.push(["Modified", Qt.formatDateTime(new Date(i.mtime * 1000), "d MMM yyyy, HH:mm") + "  ·  " + root.ago(i.mtime * 1000)])
                     return rows
                   }
@@ -3667,6 +4131,7 @@ Item {
             if (r.kind === "clip") return "Paste"
             if (r.kind === "window") return "Switch to"
             if (r.kind === "web") return "Search"
+            if (r.kind === "search") return String(r.action).indexOf("fill:") === 0 ? "Type search" : "Search " + r.detail.replace(/^Search /, "").replace(/ · .*$/, "")
             if (r.kind === "menu" || r.kind === "link") return "Open"
             if (r.kind === "app") return "Launch"
             return root.dmenuActive ? "Select" : "Run"

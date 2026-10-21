@@ -10,8 +10,13 @@ A Raycast-style launcher for the [Omarchy](https://github.com/basecamp/omarchy) 
 
 - **Recents** – what you opened last, on top of the empty query; `Ctrl+1…6` opens one directly.
 - **Ctrl+K actions** – a per-row action panel (open, copy name or path, reveal, uninstall, remove from Recent…), plus launcher settings such as the backdrop and the petals.
-- **Preview** – files, chats and clipboard entries show a preview next to the list.
+- **Rich file previews** next to `/` results, made off the typing path by the helper and cached (rows around the cursor are prefetched, so arrowing is instant): code highlighted in the theme's colours, Markdown rendered, the first page of a PDF, a video frame with its length, folder contents, image size.
 - **Clipboard history** as its own menu.
+- **Claude on the clipboard** – `Ctrl+K` on a clipboard entry, or search “explain clipboard”: *Explain*, *Fix grammar*, *Translate to English*, *Summarise* or *Ask about it…*, answered in the card. Copied images get *Explain* (Claude reads the picture).
+- **Quick web searches** – a keyword, a space, then the query: `g`, `yt`, `gh`, `aw` (Arch Wiki), `db` (Danbooru), `w`, `maps`, `crates`, `rs`, `aur` and more. Add your own in `~/.config/omarchy/extensions/launcher-searches.jsonc` (made on first run, built-ins listed inside; reuse a keyword to override, `"disabled": true` to hide).
+- **Smart calculator** – maths, plus conversions parsed by the helper: currency (`100 aud in hkd`, rates cached daily, last cache offline), time zones (`9am perth in hong kong`, `time in tokyo`) and units (`5 km in mi`, `30c in f`). Enter copies the result.
+- **Typo-tolerant search** – one missing, extra, wrong or swapped letter still finds it (`spotfy` → Spotify), always ranked below real matches.
+- **Nicknames** – `Ctrl+K → Set nickname…` on an app or menu row; typing exactly that nickname (`ff`) puts it first.
 - **Window switching** – open windows that match the query come first; Enter jumps to the running one.
 - **Inline answers** – a query ending in `?` (or Tab) asks Claude and the answer renders in the card; maths is calculated in place.
 - **File search** from a resident Rust index of `$HOME` (a few ms per query; no process per keystroke). A leading `/` searches files only.
@@ -28,7 +33,7 @@ The card follows the Omarchy theme: colours from the theme, card colour and alph
 |---|---|
 | `plugins/thomas.launcher/` | The Quickshell plugin (QML, JS, shaders, manifest). The folder keeps the plugin id `thomas.launcher` for now; it can be renamed later together with the id in `manifest.json` and `shell.json`. |
 | `plugins/thomas-motion/` | Shared motion tokens and card motion the launcher imports as `../thomas-motion`. |
-| `helper/` | `launcher-helper`, the Rust side: the resident file index (`serve`), backdrop ranking (`rank`), band cropping (`crop`) and the art download (`fetch-art`). |
+| `helper/` | `launcher-helper`, the Rust side: the resident `serve` process (file index, conversions, file previews), backdrop ranking (`rank`), band cropping (`crop`) and the art download (`fetch-art`). |
 | `scripts/sync-from-live.sh` | Copies the installed plugins back into the repo (see Development). |
 
 ## Install
@@ -66,6 +71,8 @@ hl.layer_rule({ match = { namespace = "^thomas-launcher(-petals)?$" }, no_anim =
 ```
 
 Then `omarchy restart shell`.
+
+Currency rates: [Rates By Exchange Rate API](https://www.exchangerate-api.com) (the free, no-key `open.er-api.com` endpoint).
 
 ## Art and credits
 
