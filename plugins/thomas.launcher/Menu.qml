@@ -51,6 +51,27 @@ Item {
     root.cancel()
   }
 
+  // Closing without running anything hands the keyboard back to the window
+  // that had it when the launcher opened. Otherwise Hyprland picks the most
+  // recently focused window itself, and that can be one hidden in a
+  // scratchpad (Spotify after SUPER+W): focusing it pops its special
+  // workspace open, so a plain open-and-close of the launcher "opened Spotify".
+  // A scratchpad that was not showing before the launcher opened is put away.
+  property string focusBefore: ""
+  property string specialBefore: ""
+  Process {
+    id: focusProbe
+    command: ["bash", "-c", "hyprctl monitors -j | jq -r '.[] | select(.focused) | .specialWorkspace.name'"]
+    stdout: StdioCollector { onStreamFinished: root.specialBefore = text.trim() }
+  }
+  function handBackFocus() {
+    var script = 'sleep 0.05; sp=$(hyprctl monitors -j | jq -r \'.[] | select(.focused) | .specialWorkspace.name | sub("^special:"; "")\'); '
+      + 'if [ -n "$sp" ] && [ "special:$sp" != "$1" ]; then hyprctl dispatch "hl.dsp.workspace.toggle_special(\\"$sp\\")" >/dev/null; fi; '
+      + 'if [ -n "$2" ]; then hyprctl dispatch "hl.dsp.focus({ window = \\"address:$2\\" })" >/dev/null; fi'
+    var addr = root.focusBefore.indexOf("0x") === 0 ? root.focusBefore : (root.focusBefore ? "0x" + root.focusBefore : "")
+    root.execArgs(["bash", "-c", script, "launcher-focus", root.specialBefore, addr])
+  }
+
   function refresh() {
     defaultMenuFile.reload()
     userMenuFile.reload()
@@ -126,7 +147,12 @@ Item {
   OmarchyServices.AppLibrary { id: ownAppLibrary }
   property bool deleteConfirmOpen: false
   property var deleteTarget: null
-  onOpenedChanged: if (!opened) {
+  onOpenedChanged: if (opened) {
+    // Who had the keyboard before the launcher took it (see handBackFocus).
+    root.focusBefore = Hyprland.activeToplevel && Hyprland.activeToplevel.address ? String(Hyprland.activeToplevel.address) : ""
+    focusProbe.running = true
+  } else {
+    if (!root.dmenuActive && root.applySerial !== root.requestSerial) root.handBackFocus()
     root.actionsOpen = false
     deleteConfirmOpen = false
     deleteTarget = null
@@ -211,18 +237,32 @@ Item {
   // re-ranked whenever either changes; Ctrl+K → Change backdrop picks one by hand.
   readonly property string pluginDir: decodeURIComponent(String(Qt.resolvedUrl(".")).replace(/^file:\/\//, "").replace(/\/$/, ""))
   property var backdrops: []
-  // Pre-blurred wallpaper the card glass samples (made by launcher-helper, so the
-  // launcher never blurs anything per frame). Empty = plain card colour.
-  property string glassSource: ""
-  // launcher-helper (Rust, ~/Work/assistant/launcher-helpers): backdrop ranking,
-  // glass and petal textures, and the resident file index behind file search.
+  // launcher-helper (Rust, hanami/helper): backdrop ranking,
+  // petal texture, and the resident file index behind file search.
+  // Where Claude runs for inline answers and resumed chats: $HOME/Work when it
+  // exists, else $HOME (the same place the ask and resume commands agree on).
+  readonly property string agentCd: 'cd "$HOME/Work" 2>/dev/null || cd "$HOME"; '
   readonly property string helperPath: Quickshell.env("HOME") + "/.local/bin/launcher-helper"
-  // Petal texture in the theme colour (made by the helper); the bundled white
-  // petal until the first ranking lands.
-  property string petalSource: ""
-  property bool rankedOnce: false
-  // Ambient petals behind the card while it is open (Ctrl+K toggles, saved).
-  property bool petalsOn: true
+  // Ambient petals while the launcher is open (Ctrl+K cycles, saved):
+  //   "card"   a soft ring around the card, fading out ~150 px from it
+  //   "band"   drifting through the scenery band only
+  //   "screen" a few across the whole screen
+  //   "off"
+  property string petalMode: "card"
+  readonly property var petalModes: ["card", "band", "screen", "off"]
+  readonly property var petalModeNames: ({ card: "around card", band: "band", screen: "screen", off: "off" })
+  readonly property color petalColor: root.themePalette.bright_magenta || root.themePalette.magenta || root.foreground
+  // One clock for every petal shader, ticking at 60 Hz only while petals show,
+  // so the petals cost at most 60 frames a second however fast the monitor is.
+  property real petalTime: 0
+  readonly property bool petalsShowing: root.petalMode !== "off" && root.showArt && (root.opened || card.opacity > 0.01)
+  Timer {
+    id: petalClock
+    interval: 16
+    repeat: true
+    running: root.petalsShowing
+    onTriggered: root.petalTime += interval / 1000
+  }
   readonly property string rankCachePath: Quickshell.env("HOME") + "/.cache/thomas-launcher/rank.json"
   FileView {
     path: root.rankCachePath
@@ -233,11 +273,6 @@ Item {
     try {
       var r = JSON.parse(raw)
       if (r.ranked && r.ranked.length > 0) root.backdropAuto = r.ranked[0].id
-      if (r.glass) root.glassSource = "file://" + r.glass
-      if (r.petal) root.petalSource = "file://" + r.petal
-      // A cache from an older helper (no petal yet): rank once now, not in 30 s.
-      else if (!root.rankedOnce) { root.rankedOnce = true; backdropRankTimer.restart() }
-      else if (!root.petalSource) root.petalSource = Qt.resolvedUrl("petal.png")
     } catch (e) { }
   }
   property string backdropChoice: ""      // "" = match the wallpaper
@@ -288,7 +323,7 @@ Item {
       Quickshell.env("HOME") + "/.local/state/omarchy/current/theme/colors.toml",
       root.pluginDir + "/backdrops"]
     stdout: SplitParser { onRead: function(data) { backdropRank.collected += data } }
-    onExited: { root.rankedOnce = true; root.applyRank(backdropRank.collected) }
+    onExited: root.applyRank(backdropRank.collected)
   }
   readonly property real bandOpacity: 0.62
   readonly property bool showBand: !root.dmenuActive
@@ -375,6 +410,7 @@ Item {
   // Everything that leaves the launcher goes through these two, so a test copy
   // of the shell (THOMAS_LAUNCHER_DRYRUN=1) logs instead of touching the desktop.
   readonly property bool dryRun: Quickshell.env("THOMAS_LAUNCHER_DRYRUN") === "1"
+  readonly property bool isTestCopy: root.dryRun || Quickshell.env("THOMAS_MOTION_PROBE") === "1"
   function execShell(command) {
     if (root.dryRun) { console.warn("DRYRUN sh", command); return }
     Util.execDetached(command)
@@ -1360,7 +1396,7 @@ Item {
       history: root.askHistory,
       recents: root.recents,
       backdrop: root.backdropChoice,
-      petals: root.petalsOn,
+      petals: root.petalMode,
       position: { x: root.dragOffsetX, y: root.dragOffsetY }
     }) + "\n")
   }
@@ -1372,7 +1408,7 @@ Item {
     root.askHistory = Array.isArray(st.history) ? st.history : []
     root.recents = Array.isArray(st.recents) ? st.recents : []
     root.backdropChoice = String(st.backdrop || "")
-    root.petalsOn = st.petals !== false
+    root.petalMode = st.petals === false ? "off" : (root.petalModes.indexOf(st.petals) >= 0 ? st.petals : "card")
     root.dragOffsetX = Number((st.position && st.position.x) || 0)
     root.dragOffsetY = Number((st.position && st.position.y) || 0)
     if (!askProc.running) {
@@ -1675,7 +1711,7 @@ Item {
       add("󰭹", "Open chat", function() { root.activateRow(row) }, "↵")
       add("󰆍", "Continue in terminal", function() {
         root.recordRecent(row); root.leave()
-        root.execShell("omarchy-launch-tui --app-id=org.omarchy.claude bash -c " + Util.shellQuote("cd ~/Work && exec claude --resume " + Util.shellQuote(row.target)))
+        root.execShell("omarchy-launch-tui --app-id=org.omarchy.claude bash -c " + Util.shellQuote(root.agentCd + "exec claude --resume " + Util.shellQuote(row.target)))
       })
       add("󰆏", "Copy last answer", function() {
         var h = root.historyEntry(row.target)
@@ -1727,8 +1763,8 @@ Item {
         root.backdropChoice = ""
         root.saveState()
       }, "", { keepOpen: true, liveHint: "backdropAuto" })
-      add("󰉊", "Petals on/off", function() {
-        root.petalsOn = !root.petalsOn
+      add("󰉊", "Petals: around card / band / screen / off", function() {
+        root.petalMode = root.petalModes[(root.petalModes.indexOf(root.petalMode) + 1) % root.petalModes.length]
         root.saveState()
       }, "", { keepOpen: true, liveHint: "petals" })
     }
@@ -1970,7 +2006,7 @@ Item {
   function openAskInTerminal(question) {
     var cmd
     if (root.answerOpen && root.askSessionId) {
-      cmd = "omarchy-launch-tui --app-id=org.omarchy.claude bash -c " + Util.shellQuote("cd ~/Work && exec claude --resume " + Util.shellQuote(root.askSessionId))
+      cmd = "omarchy-launch-tui --app-id=org.omarchy.claude bash -c " + Util.shellQuote(root.agentCd + "exec claude --resume " + Util.shellQuote(root.askSessionId))
     } else if (question) {
       cmd = "omarchy-agent-prompt " + Util.shellQuote(question)
     } else return
@@ -2264,7 +2300,7 @@ Item {
   // than 2 s, e.g. at startup) are ignored. The test copy never watches it.
   property real lastRequestAt: 0
   FileView {
-    path: Quickshell.env("THOMAS_MOTION_PROBE") === "1" ? "" : Quickshell.env("XDG_RUNTIME_DIR") + "/thomas-launcher-request.json"
+    path: root.isTestCopy ? "" : Quickshell.env("XDG_RUNTIME_DIR") + "/thomas-launcher-request.json"
     watchChanges: true
     printErrors: false
     onFileChanged: reload()
@@ -2285,7 +2321,9 @@ Item {
   // SUPER+SPACE straight into the shell (Hyprland global shortcut, no process
   // spawn). `omarchy-menu toggle` (IPC) still works for scripts.
   GlobalShortcut {
-    appid: Quickshell.env("THOMAS_MOTION_PROBE") === "1" ? "thomasprobe" : "thomas"
+    // A test copy must never answer the real SUPER+SPACE (it would toggle a
+    // hidden second launcher on every press).
+    appid: root.isTestCopy ? "thomasprobe" : "thomas"
     name: "launcher"
     description: "Launcher"
     onPressed: {
@@ -2459,90 +2497,49 @@ Item {
       if (root.guardsPending) Qt.callLater(function() { root.evaluateGuards() })
     }
   }
-  // Petals get their own see-through layer just under the launcher. Their
-  // continuous motion then redraws only this small scene (the particles),
-  // never the card with its text, icons and art.
-  //
-  // The particle system is made once the theme-coloured petal texture exists
-  // (Qt's painter drops its tint colour for the petals made before the first
-  // frame, so the colour lives in the texture; a theme change rebuilds it) and
-  // is paused, not stopped, while the launcher is closed: the
-  // petals carry on from where they were at the next open, and nothing runs
-  // or draws in between.
-  onPetalSourceChanged: {
-    petalLoader.active = false
-    Qt.callLater(function() { petalLoader.active = root.petalSource !== "" })
-  }
-  LazyLoader {
-    id: petalLoader
-    active: false
-    PanelWindow {
-      id: petalPanel
-      property alias system: petalSystem
-      // Mapped only while petals move, so a closed launcher adds no layer at all.
-      visible: !petalSystem.paused && cardMotion.windowVisible
-      mask: cardMotion.noInput
-      anchors { top: true; bottom: true; left: true; right: true }
-      color: "transparent"
-      WlrLayershell.namespace: "thomas-launcher-petals"
-      WlrLayershell.layer: WlrLayer.Top
-      WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-      screen: cardMotion.probeScreen
-      exclusionMode: ExclusionMode.Ignore
+  // Petals ("card" and "screen") get their own see-through layer just under
+  // the launcher, with no blur, so their motion redraws only one shader and
+  // never makes the compositor re-blur the card. Mapped only while they show.
+  PanelWindow {
+    id: petalPanel
+    visible: root.petalsShowing && root.petalMode !== "band" && cardMotion.windowVisible
+    mask: cardMotion.noInput
+    anchors { top: true; bottom: true; left: true; right: true }
+    color: "transparent"
+    WlrLayershell.namespace: "thomas-launcher-petals"
+    WlrLayershell.layer: WlrLayer.Top
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+    screen: cardMotion.probeScreen
+    exclusionMode: ExclusionMode.Ignore
 
-      // They sit behind the card, so they never cross the rows. Positions are
-      // computed in the particle shader from start, velocity and acceleration;
-      // the CPU only emits.
-      Item {
-        id: petalLayer
-        anchors.fill: parent
-        ParticleSystem {
-          id: petalSystem
-          anchors.fill: parent
-          // Fades with the card, and in or out when toggled, never all at once.
-          property real level: root.petalsOn && root.showArt ? 1 : 0
-          Behavior on level { NumberAnimation { duration: Motion.light; easing.type: Easing.BezierSpline; easing.bezierCurve: Motion.glow } }
-          opacity: card.opacity * level
-          paused: !(opacity > 0.01 || (root.opened && level > 0))
-          ImageParticle {
-            source: root.petalSource
-            alpha: 0.85
-            alphaVariation: 0.25
-            rotationVariation: 180
-            rotationVelocity: 25
-            rotationVelocityVariation: 60
-            entryEffect: ImageParticle.Fade
-          }
-          // Drifts in from the top, leaning left like the art's wind; startTime
-          // fills the screen from the start instead of raining in from empty.
-          Emitter {
-            x: parent.width * 0.35
-            y: -Style.space(20)
-            width: parent.width * 0.75
-            height: Style.space(10)
-            emitRate: 7
-            lifeSpan: 11000
-            lifeSpanVariation: 2000
-            startTime: 11000
-            size: Style.space(15)
-            sizeVariation: Style.space(6)
-            velocity: AngleDirection { angle: 150; angleVariation: 22; magnitude: Style.space(95); magnitudeVariation: Style.space(35) }
-            acceleration: PointDirection { y: Style.space(4); yVariation: Style.space(3); xVariation: Style.space(4) }
-          }
-          Emitter {
-            x: parent.width + Style.space(10)
-            y: 0
-            width: Style.space(10)
-            height: parent.height * 0.7
-            emitRate: 3
-            lifeSpan: 13000
-            startTime: 13000
-            size: Style.space(13)
-            sizeVariation: Style.space(5)
-            velocity: AngleDirection { angle: 170; angleVariation: 14; magnitude: Style.space(100); magnitudeVariation: Style.space(30) }
-            acceleration: PointDirection { y: Style.space(5); yVariation: Style.space(3) }
-          }
-        }
+    Item {
+      id: petalLayer
+      anchors.fill: parent
+      ShaderEffect {
+        id: petalField
+        readonly property bool around: root.petalMode === "card"
+        // Around the card only the ring is drawn; on the whole screen, all of it.
+        readonly property real pad: Style.space(170)
+        x: around ? Math.max(0, panel.cardLeft - pad) : 0
+        y: around ? Math.max(0, panel.effectiveCardTop - pad) : 0
+        width: around ? Math.min(parent.width - x, card.width + pad * 2) : parent.width
+        height: around ? Math.min(parent.height - y, card.height + pad * 2) : parent.height
+        // Fades with the card, and in or out when switched, never all at once.
+        property real level: root.petalMode === "card" || root.petalMode === "screen" ? 1 : 0
+        Behavior on level { NumberAnimation { duration: Motion.light; easing.type: Easing.BezierSpline; easing.bezierCurve: Motion.glow } }
+        opacity: card.opacity * level
+        property vector2d size: Qt.vector2d(width, height)
+        property real time: root.petalTime
+        property real mode: around ? 1 : 0
+        property vector4d cardRect: Qt.vector4d(panel.cardLeft - x, panel.effectiveCardTop - y, card.width, card.height)
+        property real radius: root.cornerRadius
+        property real reach: Style.space(150)
+        // About 25 petals across a whole screen; denser in the smaller ring.
+        property real density: around ? 0.42 : 0.12
+        property real scale: Style.space(100) / 100
+        property vector4d tint: Qt.vector4d(root.petalColor.r, root.petalColor.g, root.petalColor.b, 1)
+        property real bandFadeFrom: 0
+        fragmentShader: Qt.resolvedUrl("shaders/petals.frag.qsb")
       }
     }
   }
@@ -2557,9 +2554,8 @@ Item {
     mask: cardMotion.shown ? null : cardMotion.noInput
     anchors { top: true; bottom: true; left: true; right: true }
     color: "transparent"
-    // Own namespace with no Hyprland blur: the card draws its own glass from a
-    // pre-blurred wallpaper, so the compositor never re-blurs it per frame
-    // (petals would otherwise damage the layer every frame).
+    // Own namespace (the petals have a separate one, so they never trigger a
+    // re-blur); looknfeel.lua gives it the same blur rule as every other popup.
     WlrLayershell.namespace: "thomas-launcher"
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.keyboardFocus: root.opened && !cardMotion.probe ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
@@ -2710,34 +2706,53 @@ Item {
       radius: root.cornerRadius
       x: panel.cardLeft
       y: panel.effectiveCardTop
-      color: glass.visible ? "transparent" : Qt.rgba(root.background.r, root.background.g, root.background.b, Math.max(root.background.a, 0.94))
+      color: root.background
       borderSpec: root.borderSpec
       padding: root.contentMargin
       transform: [cardMotion.zoom, cardMotion.shift]
 
-      // Glass: the pre-blurred wallpaper tinted with the [menu] card colour, and
-      // the scenery band fading softly into it. One shader pass, nothing per frame.
+      // Scenery band: only the art is drawn here. It fades softly into the
+      // card below it, which stays the shared see-through popup glass (the
+      // [menu] colour and alpha over Hyprland's real blur, like kitty).
       ShaderEffect {
-        id: glass
-        visible: root.glassSource !== ""
+        id: bandArt
+        visible: root.showBand && bandImage.status === Image.Ready
         x: card.borderLeft
         y: card.borderTop
         width: card.width - card.borderLeft - card.borderRight
-        height: card.height - card.borderTop - card.borderBottom
-        readonly property real bandBottom: card.contentTopInset + root.headerHeight + Style.space(56)
+        height: Math.min(card.contentTopInset + root.headerHeight + Style.space(56), card.height - card.borderTop - card.borderBottom)
         property vector2d size: Qt.vector2d(width, height)
-        property vector2d cardPos: Qt.vector2d(card.x + x, card.y + y)
-        property vector2d screenSize: Qt.vector2d(panel.width, panel.height)
         property real radius: Math.max(0, root.cornerRadius - card.borderTop)
-        property color tint: root.background
-        property real bandHeight: root.showBand ? Math.min(bandBottom, height) : 0
-        property real bandFadeFrom: 0.42
+        property real fadeFrom: 0.42
         property real bandAlpha: root.bandOpacity
         property real bandAspect: 300 / 1600
-        property real hasBand: root.showBand && bandImage.status === Image.Ready ? 1 : 0
-        property var wall: Image { source: root.glassSource; asynchronous: true; smooth: true; visible: false }
         property var band: Image { id: bandImage; source: root.bandSource; asynchronous: true; smooth: true; visible: false }
-        fragmentShader: Qt.resolvedUrl("shaders/glass.frag.qsb")
+        fragmentShader: Qt.resolvedUrl("shaders/band.frag.qsb")
+      }
+
+      // "band" petals: drift through the scenery band, over the art and under
+      // the text, fading out with the band.
+      ShaderEffect {
+        id: bandPetals
+        visible: opacity > 0.01 && bandArt.visible
+        x: bandArt.x
+        y: bandArt.y
+        width: bandArt.width
+        height: bandArt.height
+        property real level: root.petalMode === "band" && root.petalsShowing ? 1 : 0
+        Behavior on level { NumberAnimation { duration: Motion.light; easing.type: Easing.BezierSpline; easing.bezierCurve: Motion.glow } }
+        opacity: level
+        property vector2d size: Qt.vector2d(width, height)
+        property real time: root.petalTime
+        property real mode: 2
+        property vector4d cardRect: Qt.vector4d(0, 0, width, height)
+        property real radius: 0
+        property real reach: 0
+        property real density: 0.55
+        property real scale: Style.space(80) / 100
+        property vector4d tint: Qt.vector4d(root.petalColor.r, root.petalColor.g, root.petalColor.b, 1)
+        property real bandFadeFrom: 0.35
+        fragmentShader: Qt.resolvedUrl("shaders/petals.frag.qsb")
       }
 
       // Drag by the search field or any empty part of the card; double-click
@@ -3091,6 +3106,9 @@ Item {
             clip: true
             spacing: root.rowSpacing
             boundsBehavior: Flickable.StopAtBounds
+            // Rows dissolve into the card at a scrolled edge (EdgeFade.qml).
+            layer.enabled: contentHeight > height + 1
+            layer.effect: EdgeFade { view: resultList; length: Style.space(28) }
 
             section.property: "section"
             section.criteria: ViewSection.FullString
@@ -3320,44 +3338,6 @@ Item {
             }
           }
 
-          // Scroll scrims. The clipped row already marks the fold at rest;
-          // these keep both edges honest once the list has been scrolled,
-          // when content hides above the card top as well as below. Strength
-          // tracks the distance still hidden past each edge rather than
-          // animating on a clock, so a programmatic jump — wrapping from the
-          // last row back to the first — lands with the fade already applied.
-          Rectangle {
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.rightMargin: rowsArea.listInset
-            anchors.top: parent.top
-            height: Math.min(Style.space(28), parent.height / 2)
-            visible: opacity > 0
-            opacity: resultList.contentHeight > resultList.height
-              ? Math.max(0, Math.min(1, (resultList.contentY - resultList.originY) / height))
-              : 0
-            gradient: Gradient {
-              GradientStop { position: 0; color: root.background }
-              GradientStop { position: 1; color: Util.alpha(root.background, 0) }
-            }
-          }
-
-          Rectangle {
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.rightMargin: rowsArea.listInset
-            anchors.bottom: parent.bottom
-            height: Math.min(Style.space(28), parent.height / 2)
-            visible: opacity > 0
-            opacity: resultList.contentHeight > resultList.height
-              ? Math.max(0, Math.min(1, (resultList.originY + resultList.contentHeight - resultList.height - resultList.contentY) / height))
-              : 0
-            gradient: Gradient {
-              GradientStop { position: 0; color: Util.alpha(root.background, 0) }
-              GradientStop { position: 1; color: root.background }
-            }
-          }
-
           // File preview pane (file search only).
           Item {
             id: previewPane
@@ -3566,6 +3546,8 @@ Item {
             clip: true
             contentWidth: width
             contentHeight: answerColumn.implicitHeight
+            layer.enabled: contentHeight > height + 1
+            layer.effect: EdgeFade { view: answerFlick; length: Style.space(24) }
             boundsBehavior: Flickable.StopAtBounds
             onContentHeightChanged: if (root.askFollowTail) contentY = Math.max(0, contentHeight - height)
             onMovementEnded: root.askFollowTail = contentY >= contentHeight - height - 2
@@ -3810,6 +3792,8 @@ Item {
           clip: true
           interactive: false
           model: root.actionsShown
+          layer.enabled: contentHeight > height + 1
+          layer.effect: EdgeFade { view: actionsList; length: Style.space(18) }
           currentIndex: root.actionsIndex
           onCurrentIndexChanged: positionViewAtIndex(currentIndex, ListView.Contain)
 
@@ -3869,7 +3853,7 @@ Item {
               textFormat: Text.PlainText
               text: actRow.modelData.liveHint === "backdrop" ? root.backdropLabel()
                 : actRow.modelData.liveHint === "backdropAuto" ? (root.backdropChoice ? "" : "on")
-                : actRow.modelData.liveHint === "petals" ? (root.petalsOn ? "on" : "off")
+                : actRow.modelData.liveHint === "petals" ? root.petalModeNames[root.petalMode]
                 : actRow.modelData.hint || ""
               color: actRow.current ? root.selectedText : root.foreground
               opacity: 0.45

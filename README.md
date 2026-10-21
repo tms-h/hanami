@@ -4,6 +4,8 @@ A Raycast-style launcher for the [Omarchy](https://github.com/basecamp/omarchy) 
 
 ![hanami](docs/screenshot.png)
 
+*The screenshot uses a generated gradient in place of the band art and leaves out the character art, which is not part of this repository.*
+
 ## Features
 
 - **Recents** – what you opened last, on top of the empty query; `Ctrl+1…6` opens one directly.
@@ -15,9 +17,10 @@ A Raycast-style launcher for the [Omarchy](https://github.com/basecamp/omarchy) 
 - **File search** from a resident Rust index of `$HOME` (a few ms per query; no process per keystroke). A leading `/` searches files only.
 - **Scenery band** – a calm strip of a landscape painting behind the search bar, picked to match the wallpaper's palette and fading into the card.
 - **Ganyu reactions** – idle, thinking and happy poses with a short speech bubble.
-- **Ambient petals** on their own layer, in the theme's colour; toggle in Ctrl+K.
+- **Ambient petals**, drawn by one shader in the theme's colour and capped at 60 fps. `Ctrl+K → Petals` cycles between *around card* (default: a soft ring that fades out about 150 px from the card), *band* (only through the scenery band), *screen* (about 25 across the whole screen) and *off*.
+- **Soft edges** – scrolling lists fade out at their top and bottom instead of being cut off.
 
-The card follows the Omarchy theme: colours from the theme, card colour and alpha from `~/.config/omarchy/shell.toml` `[menu]`, and the compositor's blur behind it.
+The card follows the Omarchy theme: colours from the theme, card colour and alpha from `~/.config/omarchy/shell.toml` `[menu]`, and the compositor's real blur behind it (the same blur your windows and other popups get; there is no fake glass). Only the scenery band fades in a shader, into that blur.
 
 ## Layout
 
@@ -25,7 +28,7 @@ The card follows the Omarchy theme: colours from the theme, card colour and alph
 |---|---|
 | `plugins/thomas.launcher/` | The Quickshell plugin (QML, JS, shaders, manifest). The folder keeps the plugin id `thomas.launcher` for now; it can be renamed later together with the id in `manifest.json` and `shell.json`. |
 | `plugins/thomas-motion/` | Shared motion tokens and card motion the launcher imports as `../thomas-motion`. |
-| `helper/` | `launcher-helper`, the Rust side: the resident file index (`serve`), backdrop ranking and petal tint (`rank`), band cropping (`crop`) and the art download (`fetch-art`). |
+| `helper/` | `launcher-helper`, the Rust side: the resident file index (`serve`), backdrop ranking (`rank`), band cropping (`crop`) and the art download (`fetch-art`). |
 | `scripts/sync-from-live.sh` | Copies the installed plugins back into the repo (see Development). |
 
 ## Install

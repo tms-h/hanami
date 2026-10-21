@@ -1,8 +1,7 @@
 //! Launcher backdrops (port of the plugin's backdrops.py).
 //!
 //! crop: pick the calmest 16:3 window of a picture's sky (under the search text).
-//! rank: score each band against the wallpaper and theme palette, best first,
-//!       and write the theme-tinted petal texture under ~/.cache/thomas-launcher/.
+//! rank: score each band against the wallpaper and theme palette, best first.
 //!
 //! Palette match = 65% hue similarity (chroma-weighted 18-bin hue histogram,
 //! cosine) + 20% saturation closeness + 15% brightness closeness. The theme's
@@ -187,7 +186,7 @@ pub fn crop_cmd(src: &str, dst: &str) -> Res<()> {
             n += 1.0;
         }
         let cost = busy - 0.15 * (c / n) - 0.05 * (l / n); // calm first, then colourful and not murky
-        if best.map_or(true, |b| cost < b.0) {
+        if best.is_none_or(|b| cost < b.0) {
             best = Some((cost, y, busy));
         }
         y += 2;
@@ -268,54 +267,10 @@ fn clear_old_glass() {
     let dir = PathBuf::from(home).join(".cache/thomas-launcher");
     let Ok(rd) = fs::read_dir(&dir) else { return };
     for old in rd.flatten() {
-        if old.file_name().to_string_lossy().starts_with("glass-") {
+        if old.file_name().to_string_lossy().starts_with("glass-") || old.file_name().to_string_lossy().starts_with("petal-") {
             let _ = fs::remove_file(old.path());
         }
     }
-}
-
-/// The theme colour petals take: bright_magenta, else magenta.
-fn theme_petal_colour(path: &str) -> Option<[u8; 3]> {
-    let text = fs::read_to_string(path).ok()?;
-    let mut found: Option<[u8; 3]> = None;
-    for line in text.lines() {
-        let l = line.trim_start();
-        for (key, strong) in [("bright_magenta", true), ("magenta", false)] {
-            let Some(rest) = l.strip_prefix(key) else { continue };
-            let Some(rest) = rest.trim_start().strip_prefix('=') else { continue };
-            let Some(hex) = rest.trim_start().strip_prefix("\"#") else { continue };
-            if hex.len() < 6 || !hex[..6].bytes().all(|b| b.is_ascii_hexdigit()) { continue }
-            let c = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap();
-            if strong || found.is_none() { found = Some([c(0), c(2), c(4)]); }
-            if strong { return found; }
-        }
-    }
-    found
-}
-
-/// The petal texture tinted with the theme colour, cached by colour. The
-/// launcher's particles use it as is: Qt's particle painter drops the tint
-/// colour for petals made before the first frame, so the colour lives in the
-/// texture instead.
-fn petal(colors: &str, plugin_dir: &Path) -> Option<PathBuf> {
-    let [r, g, b] = theme_petal_colour(colors)?;
-    let dir = PathBuf::from(std::env::var("HOME").ok()?).join(".cache/thomas-launcher");
-    let out = dir.join(format!("petal-{r:02x}{g:02x}{b:02x}.png"));
-    if out.exists() { return Some(out); }
-    let mut im = image::open(plugin_dir.join("petal.png")).ok()?.to_rgba8();
-    for p in im.pixels_mut() {
-        p.0[0] = (p.0[0] as u32 * r as u32 / 255) as u8;
-        p.0[1] = (p.0[1] as u32 * g as u32 / 255) as u8;
-        p.0[2] = (p.0[2] as u32 * b as u32 / 255) as u8;
-    }
-    fs::create_dir_all(&dir).ok()?;
-    for old in fs::read_dir(&dir).ok()?.flatten() {
-        if old.file_name().to_string_lossy().starts_with("petal-") { let _ = fs::remove_file(old.path()); }
-    }
-    let tmp = dir.join(format!("petal-{r:02x}{g:02x}{b:02x}.tmp.png"));
-    im.save(&tmp).ok()?;
-    fs::rename(&tmp, &out).ok()?;
-    Some(out)
 }
 
 fn json_str(s: &str) -> String {
@@ -366,11 +321,9 @@ pub fn rank_cmd(args: &[String]) -> Res<()> {
     }
     out.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal));
     let rows: Vec<String> = out.into_iter().map(|r| r.1).collect();
-    let petal = dir.parent().and_then(|pd| petal(&a[1], pd));
     let r = format!(
-        "{{\"wallpaper\": {}, \"petal\": {}, \"ranked\": [{}]}}",
+        "{{\"wallpaper\": {}, \"ranked\": [{}]}}",
         json_str(&wp_path.to_string_lossy()),
-        petal.map(|p| json_str(&p.to_string_lossy())).unwrap_or_else(|| "null".into()),
         rows.join(", ")
     );
     if let Some(c) = cache {
