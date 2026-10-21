@@ -181,9 +181,11 @@ Item {
   property var borderSpec: Border.none()
   property color scrim: Commons.Color.menu.scrim
   property color selectedBackground: Commons.Color.menu.selectedBackground
-  // The selected row reads clearly on the glass: the theme's own selection
-  // colour at about twice its strength.
-  readonly property color selectedStrong: Qt.rgba(root.selectedBackground.r, root.selectedBackground.g, root.selectedBackground.b, Math.min(1, root.selectedBackground.a * 1.9))
+  // Every highlight (the selected row, the current Ctrl+K action, selected
+  // text) is one recipe: the theme accent as a see-through tint, so it reads
+  // lighter than the card and never as a dark box.
+  readonly property color highlightFill: Qt.rgba(root.selectedText.r, root.selectedText.g, root.selectedText.b, 0.2)
+  readonly property color textHighlight: Qt.rgba(root.selectedText.r, root.selectedText.g, root.selectedText.b, 0.38)
   // Icon tiles take the theme palette; the glyph on them is the card colour.
   readonly property var tilePalette: [root.themePalette.blue, root.themePalette.green, root.themePalette.yellow,
     root.themePalette.magenta, root.themePalette.cyan, root.themePalette.orange, root.themePalette.red].filter(function(c) { return !!c })
@@ -3433,8 +3435,8 @@ Item {
             clip: true
             selectByMouse: true
             color: root.foreground
-            selectionColor: root.selectedBackground
-            selectedTextColor: root.selectedText
+            selectionColor: root.textHighlight
+            selectedTextColor: root.foreground
             font.family: root.fontFamily
             font.pixelSize: root.searchFontSize
             Keys.onPressed: function(event) { keyCatcher.handleKey(event) }
@@ -3464,6 +3466,11 @@ Item {
 
         Item {
           id: rowsArea
+          // Frosts and dims under the Ctrl+K panel, so the see-through panel
+          // stays readable without an opaque fill (only while it is open).
+          opacity: 1 - 0.55 * actionsPanel.t
+          layer.enabled: actionsPanel.t > 0.01
+          layer.effect: MultiEffect { blurEnabled: true; blurMax: 32; blur: actionsPanel.t }
           width: parent.width
           height: root.visibleRowsHeight
           visible: !root.answerOpen
@@ -3590,7 +3597,7 @@ Item {
               width: ListView.view.width
               height: root.rowHeightForDetail(row.detail, row.kind)
               radius: root.cornerRadius
-              color: row.hasCursor ? root.selectedStrong : "transparent"
+              color: row.hasCursor ? root.highlightFill : "transparent"
               transform: rowRipple.shift
               TM.Ripple { id: rowRipple; motion: cardMotion; step: row.index + 1 }
               borderSpec: row.hasCursor ? root.selectedBorderSpec : Border.none()
@@ -4002,6 +4009,9 @@ Item {
         Item {
           id: answerView
           visible: root.answerOpen
+          opacity: 1 - 0.55 * actionsPanel.t
+          layer.enabled: actionsPanel.t > 0.01
+          layer.effect: MultiEffect { blurEnabled: true; blurMax: 32; blur: actionsPanel.t }
           width: parent.width
           readonly property int maxHeight: Math.min(Style.space(480), panel.height - panel.effectiveCardTop - Style.gapsOut
             - root.contentMargin * 2 - root.headerHeight - root.contentSpacing * 2 - root.footerHeight)
@@ -4083,8 +4093,8 @@ Item {
                     text: Markdown.toHtml(answer, root.answerColors)
                     wrapMode: TextEdit.Wrap
                     color: root.foreground
-                    selectionColor: root.selectedBackground
-                    selectedTextColor: root.selectedText
+                    selectionColor: root.textHighlight
+                    selectedTextColor: root.foreground
                     font.family: root.answerFont
                     font.pixelSize: Style.font.heading
                     onLinkActivated: function(link) {
@@ -4227,7 +4237,10 @@ Item {
           yScale: xScale
         }
         radius: root.cornerRadius
-        color: root.opaqueMix(root.background, root.foreground, 0.07)
+        // The card itself shows through (same tint, same real blur), with a
+        // faint light lift so the panel reads lighter, never darker. The rows
+        // behind it dim instead (rowsArea / answerView opacity).
+        color: Util.alpha(root.foreground, 0.05)
         border.width: Style.spacing.hairline
         border.color: Util.alpha(root.foreground, 0.14)
 
@@ -4274,7 +4287,7 @@ Item {
             width: ListView.view.width
             height: actionsPanel.rowH
             radius: Math.max(0, root.cornerRadius - Style.space(4))
-            color: current ? root.selectedBackground : "transparent"
+            color: current ? root.highlightFill : "transparent"
             // Rows slide in one after another behind the panel's bloom.
             property real t: 0
             opacity: t
@@ -4381,7 +4394,7 @@ Item {
       width: bubbleRow.implicitWidth + Style.space(22)
       height: bubbleRow.implicitHeight + Style.space(10)
       radius: Style.space(12)
-      color: root.opaqueMix(root.background, root.foreground, 0.07)
+      color: root.background
       border.width: 1
       border.color: Qt.rgba(root.selectedText.r, root.selectedText.g, root.selectedText.b, 0.4)
       x: artPanel.x - width - Style.space(12) + Style.space(8) * (1 - popIn)
@@ -4399,14 +4412,21 @@ Item {
         target: cardMotion
         function onOpening() { moodBubble.pop(true) }
       }
-      // Tail pointing at Ganyu.
-      Rectangle {
-        width: Style.space(9)
-        height: width
-        rotation: 45
-        color: parent.color
-        anchors.verticalCenter: parent.verticalCenter
-        x: parent.width - width / 2 - 1
+      // Tail pointing at Ganyu, clipped to outside the bubble so the
+      // see-through colour never doubles up where they overlap.
+      Item {
+        x: parent.width
+        width: Style.space(7)
+        height: parent.height
+        clip: true
+        Rectangle {
+          width: Style.space(9)
+          height: width
+          rotation: 45
+          color: moodBubble.color
+          anchors.verticalCenter: parent.verticalCenter
+          x: -width / 2 - 1
+        }
       }
       Row {
         id: bubbleRow
