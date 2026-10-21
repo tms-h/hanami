@@ -349,7 +349,7 @@ function matchesQuery(entry, query, visible) {
 
   var nameText = nameSearchText(entry)
   var descriptionText = String(entry.description || "").toLowerCase()
-  var terms = String(query || "").toLowerCase().trim().split(/\s+/)
+  var terms = queryTerms(query)
 
   for (var i = 0; i < terms.length; i++) {
     if (!terms[i]) continue
@@ -361,18 +361,159 @@ function matchesQuery(entry, query, visible) {
   return true
 }
 
-// Typo tolerance: does `term` sit within one edit (a missing, extra, wrong or
-// swapped letter) of the start of `word`? "spotfy" → spotify, "fierfox" →
-// firefox. Terms under 4 letters never get it: too many false friends.
-function nearPrefix(term, word) {
+// ------------------------------------------------------------------ matching
+//
+// The question: does this query match this entry's name, and how well?
+// Tiers, best first; frecency and small tie-breaks move a row inside its tier
+// but never across one (tiers are 100 000 apart, everything else < 15 000):
+//    0  the exact label            10  a prefix of the label
+//   20  a later word starts with it, or it spells the word starts ("vsc")
+//   30  inside the label           40  inside an alias or the id
+//   60  every word in the description
+//   85  its letters in order in the label, first on a word start ("sptfy" →
+//       SPoTiFY); 88 the same in an alias or the id
+//   92  one typo away (4–6 letters), two (7+): "termnial" → terminal
+var TIER = { EXACT: 0, PREFIX: 10, WORD: 20, CONTAINS: 30, NAME: 40, DESC: 60, OTHER: 80, SUBSEQ: 85, SUBSEQ_NAME: 88, EDIT: 92 }
+
+function tierScore(items, entry, tier, penalty) {
+  var adjust = 0
+  if (entry.kind === "menu" || entry.kind === "link") adjust = -2
+  // App rows sort after all menu items, so they lose the tiebreak below to an
+  // equal match. Outrank those, but stay inside the tier so better ones win.
+  if (entry.kind === "app") adjust = -5
+  return tier * 100000 + (adjust + (penalty || 0)) * 1000 + depthFor(items, entry.id) * 25 + Math.min(entry.order || 0, 999)
+}
+
+// Word starts of the label, camelCase humps included: "Visual Studio Code"
+// → "vsc", "LibreOffice Calc" → "loc".
+function labelWords(entry) {
+  if (entry._labelWords && entry._nameLabel === entry.label) return entry._labelWords
+  nameSearchText(entry)
+  var words = String(entry.label || "").replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(function(w) { return w })
+  entry._labelWords = words
+  entry._acronym = words.map(function(w) { return w.charAt(0) }).join("")
+  return words
+}
+function acronymOf(entry) { labelWords(entry); return entry._acronym }
+function laterWordStarts(entry, needle) {
+  var words = labelWords(entry)
+  for (var i = 1; i < words.length; i++) if (words[i].indexOf(needle) === 0) return true
+  return false
+}
+
+// Which characters of a text start a word (after a space, dash, dot...).
+function startsOf(text) {
+  var starts = []
+  for (var i = 0; i < text.length; i++) starts.push(i === 0 || !/[a-z0-9]/.test(text.charAt(i - 1)) ? 1 : 0)
+  return starts
+}
+// The letters that start its words, in order: "visual studio code" → "vsc".
+function headsOf(text, starts) {
+  var heads = ""
+  for (var i = 0; i < text.length; i++) if (starts[i]) heads += text.charAt(i)
+  return heads
+}
+// The lowercase label and the full name (label, id, aliases), each with its
+// word starts, cached on the entry.
+function fuzzyTexts(entry) {
+  var name = nameSearchText(entry)
+  if (entry._fz && entry._fz.name === name) return entry._fz
+  var label = String(entry.label || "").toLowerCase()
+  var labelStarts = startsOf(label)
+  var nameStarts = startsOf(name)
+  entry._fz = { label: label, labelStarts: labelStarts, labelHeads: headsOf(label, labelStarts),
+    name: name, nameStarts: nameStarts, nameHeads: headsOf(name, nameStarts) }
+  return entry._fz
+}
+
+// Best in-order placement of `q` in `text`: each letter 1, on a word start
+// +2, right after the previous letter +2; every skipped character -0.3. The
+// first letter must sit on a word start. A two-letter query also needs its
+// second letter adjacent or on a word start ("st" is not s…t anywhere).
+// Returns the score (at most 3 per letter); below zero, the gaps outweigh
+// the hits (letters scattered across a long name) and it is no match.
+var GAP = 0.3
+var NEG = -1e9
+var _prev = []
+var _cur = []
+function subsequenceScore(q, text, starts, heads) {
+  var n = text.length
+  var m = q.length
+  // Most names fail here, before any table: no word starts with the letter.
+  if (heads !== undefined && heads.indexOf(q.charAt(0)) < 0) return -1
+  // Two letters (adjacent pairs already matched as plain text): both on word
+  // starts, in order, e.g. "gc" in "google chrome".
+  if (m === 2 && heads !== undefined) {
+    var h = heads.indexOf(q.charAt(0))
+    return h >= 0 && heads.indexOf(q.charAt(1), h + 1) >= 0 ? 6 : -1
+  }
+  var pos = -1
+  for (var g = 0; g < m; g++) {
+    pos = text.indexOf(q.charAt(g), pos + 1)
+    if (pos < 0) return -1
+  }
+  var prev = _prev
+  var cur = _cur
+  var c0 = q.charCodeAt(0)
+  for (var j = 0; j < n; j++) prev[j] = text.charCodeAt(j) === c0 && starts[j] ? 3 : NEG
+  for (var i = 1; i < m; i++) {
+    var c = q.charCodeAt(i)
+    var run = NEG
+    var alive = false
+    for (j = 0; j < n; j++) {
+      var v = NEG
+      if (j > 0 && text.charCodeAt(j) === c) {
+        if (prev[j - 1] > NEG / 2) v = prev[j - 1] + 3
+        if (run > NEG / 2 && (m > 2 || starts[j])) v = Math.max(v, run + 1 + (starts[j] ? 2 : 0))
+      }
+      cur[j] = v
+      if (v > NEG / 2) alive = true
+      if (j >= 1) run = Math.max(run - GAP, prev[j - 1] - GAP)
+    }
+    if (!alive) return -1
+    var t = prev; prev = cur; cur = t
+  }
+  var best = NEG
+  for (j = 0; j < n; j++) if (prev[j] > best) best = prev[j]
+  return best > NEG / 2 ? best : -1
+}
+
+// In order from some word start, found with indexOf only (no table): for
+// the long hidden text, whose hits rank in their own lower tier anyway. The
+// same limit as the table: no more skipped letters than the hits can carry.
+function inOrderFromWordStart(q, text, starts, heads) {
+  if (heads.indexOf(q.charAt(0)) < 0) return false
+  var m = q.length
+  var maxSkipped = Math.floor((m + 2) / GAP)
+  var from = 0
+  while (true) {
+    var p = text.indexOf(q.charAt(0), from)
+    if (p < 0) return false
+    from = p + 1
+    if (!starts[p]) continue
+    var pos = p
+    for (var i = 1; i < m && pos >= 0; i++) pos = text.indexOf(q.charAt(i), pos + 1)
+    if (pos < 0) return false
+    if (pos - p + 1 - m <= maxSkipped) return true
+  }
+}
+
+// Edit distance (missing, extra, wrong or swapped letter) from `term` to the
+// closest start of `word`, if it is at most `k`; else -1.
+var _d0 = []
+var _d1 = []
+var _d2 = []
+function prefixDistance(term, word, k) {
   var n = term.length
-  var m = Math.min(word.length, n + 1)
-  if (m < n - 1) return false
-  var prev2 = null
-  var prev = []
+  var m = Math.min(word.length, n + k)
+  if (m < n - k) return -1
+  // Three rolling rows, reused: no allocation per word.
+  var prev2 = _d0
+  var prev = _d1
+  var cur = _d2
   for (var j = 0; j <= m; j++) prev[j] = j
   for (var i = 1; i <= n; i++) {
-    var cur = [i]
+    cur[0] = i
     var rowMin = i
     var a = term.charCodeAt(i - 1)
     for (j = 1; j <= m; j++) {
@@ -382,70 +523,93 @@ function nearPrefix(term, word) {
       cur[j] = v
       if (v < rowMin) rowMin = v
     }
-    if (rowMin > 1) return false
+    if (rowMin > k) return -1
+    var spare = prev2
     prev2 = prev
     prev = cur
+    cur = spare
   }
-  for (j = Math.max(0, n - 1); j <= m; j++) if (prev[j] <= 1) return true
-  return false
+  var best = -1
+  for (j = Math.max(0, n - k); j <= m; j++) if (prev[j] <= k && (best < 0 || prev[j] < best)) best = prev[j]
+  return best
+}
+function nearPrefix(term, word) { return prefixDistance(term, word, 1) >= 0 }
+
+// The score of an entry that failed the plain match (matchesQuery), or -1.
+// Each word of the query must land somehow; the weakest decides the tier.
+// One keystroke asks this of every entry with the same query: split it once.
+var _termsFor = null
+var _terms = []
+function queryTerms(query) {
+  if (query !== _termsFor) {
+    _termsFor = query
+    _terms = String(query || "").toLowerCase().trim().split(/\s+/).filter(function(t) { return t })
+  }
+  return _terms
 }
 
-var FUZZY_MIN = 4
-
-// Every term matches the name as usual, or (4+ letters) is one typo away from
-// the start of one of its words. Only asked of entries that failed matchesQuery.
-function fuzzyMatches(entry, query, visible) {
-  if (!entry || entry.id === "root" || !visible) return false
-  var terms = String(query || "").toLowerCase().trim().split(/\s+/)
+function fuzzyScore(items, entry, query, visible) {
+  if (!entry || entry.id === "root" || !visible) return -1
+  var terms = queryTerms(query)
+  if (terms.length === 0) return -1
+  if (terms.length === 1 && terms[0].length >= 2 && acronymOf(entry).indexOf(terms[0]) === 0) return tierScore(items, entry, TIER.WORD, 0)
   var nameText = nameSearchText(entry)
-  var words = null
-  var fuzzed = false
+  var tier = 0
+  var penalty = 0
   for (var i = 0; i < terms.length; i++) {
     var t = terms[i]
-    if (!t || nameText.indexOf(t) >= 0) continue
-    if (t.length < FUZZY_MIN) return false
-    if (!words) words = nameWords(entry)
-    var hit = false
-    for (var w = 0; w < words.length && !hit; w++) {
-      // Cheap gate before the table: one of the first two letters must agree.
-      var word = words[w]
-      if (word.length < t.length - 1) continue
-      var w0 = word.charCodeAt(0), w1 = word.charCodeAt(1), t0 = t.charCodeAt(0), t1 = t.charCodeAt(1)
-      if (w0 !== t0 && w1 !== t1 && w0 !== t1 && w1 !== t0) continue
-      hit = nearPrefix(t, word)
+    if (nameText.indexOf(t) >= 0) { tier = Math.max(tier, TIER.NAME); continue }
+    if (t.length >= 2) {
+      // The visible label first: a hit hidden in an id or alias ranks lower.
+      var fz = fuzzyTexts(entry)
+      var inLabel = true
+      var sq = subsequenceScore(t, fz.label, fz.labelStarts, fz.labelHeads)
+      if (sq < 0 && t.length >= 3 && inOrderFromWordStart(t, fz.name, fz.nameStarts, fz.nameHeads)) { inLabel = false; sq = 1.5 * t.length }
+      if (sq >= 0) {
+        tier = Math.max(tier, inLabel ? TIER.SUBSEQ : TIER.SUBSEQ_NAME)
+        penalty = Math.max(penalty, Math.round((1 - Math.min(1, sq / (3 * t.length))) * 9))
+        continue
+      }
     }
-    if (!hit) return false
-    fuzzed = true
+    var k = t.length >= 7 ? 2 : t.length >= 4 ? 1 : 0
+    if (!k) return -1
+    var words = nameWords(entry)
+    var best = -1
+    for (var w = 0; w < words.length; w++) {
+      var word = words[w]
+      if (word.length < t.length - k) continue
+      // Cheap gate before the table: the first letter is right, dropped
+      // ("potify") or doubled up front; a wrong first letter is rare.
+      var w0 = word.charCodeAt(0), t0 = t.charCodeAt(0)
+      if (w0 !== t0 && word.charCodeAt(1) !== t0 && w0 !== t.charCodeAt(1)) continue
+      var d = prefixDistance(t, word, k)
+      if (d >= 0 && (best < 0 || d < best)) best = d
+    }
+    if (best < 0) return -1
+    tier = Math.max(tier, TIER.EDIT)
+    penalty = Math.max(penalty, best * 3)
   }
-  return fuzzed
+  return tierScore(items, entry, tier, penalty)
 }
-
-// Below every real match (the weakest tier is 80): typos never outrank text
-// that matched, even with the full frecency boost (at most 9 000).
-var FUZZY_TIER = 95
 
 function searchScore(items, entry, query) {
   var needle = String(query || "").toLowerCase().trim()
   var label = entry.label.toLowerCase()
   var nameText = nameSearchText(entry)
   var descriptionText = String(entry.description || "").toLowerCase()
-  var score = 80
+  var tier = TIER.OTHER
 
-  if (label === needle) score = entry.parent === "root" ? 2 : 0
+  if (label === needle) tier = entry.parent === "root" ? 2 : 0
   // An installed app whose name contains the query as a whole word ("zen"
   // for Zen Browser) beats exact-labeled menu entries like Install > Zen.
-  else if (entry.kind === "app" && label.split(/\s+/).indexOf(needle) >= 0) score = 0
-  else if (label.indexOf(needle) === 0) score = 10
-  else if (label.indexOf(needle) >= 0) score = 30
-  else if (nameText.indexOf(needle) >= 0) score = 40
-  else if (descriptionTextMatches(needle, descriptionText)) score = 60
+  else if (entry.kind === "app" && label.split(/\s+/).indexOf(needle) >= 0) tier = 0
+  else if (label.indexOf(needle) === 0) tier = TIER.PREFIX
+  else if (laterWordStarts(entry, needle) || (needle.length >= 2 && acronymOf(entry).indexOf(needle) === 0)) tier = TIER.WORD
+  else if (label.indexOf(needle) >= 0) tier = TIER.CONTAINS
+  else if (nameText.indexOf(needle) >= 0) tier = TIER.NAME
+  else if (descriptionTextMatches(needle, descriptionText)) tier = TIER.DESC
 
-  if (entry.kind === "menu" || entry.kind === "link") score -= 2
-  // App rows sort after all menu items, so they lose the tiebreak below to an
-  // equal match. Outrank those, but stay inside the tier so better ones win.
-  if (entry.kind === "app") score -= 5
-
-  return score * 1000 + depthFor(items, entry.id) * 25 + entry.order
+  return tierScore(items, entry, tier, 0)
 }
 
 function displayRow(items, itemOrder, checkedResults, entry, detail, score, section) {
@@ -576,7 +740,7 @@ function guardScript(items) {
 
 if (typeof module !== "undefined") {
   module.exports = {
-    nearPrefix: nearPrefix, fuzzyMatches: fuzzyMatches, FUZZY_TIER: FUZZY_TIER,
+    nearPrefix: nearPrefix, prefixDistance: prefixDistance, subsequenceScore: subsequenceScore, fuzzyScore: fuzzyScore, TIER: TIER,
     guardReaders: GUARD_READERS,
     guardScript: guardScript,
     stripJsonc: stripJsonc,

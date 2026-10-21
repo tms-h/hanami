@@ -784,11 +784,14 @@ Item {
   }
 
   function matchesQuery(entry, query) {
-    return MenuModel.matchesQuery(entry, query, root.isVisible(entry))
+    return MenuModel.matchesQuery(entry, query, true) && root.isVisible(entry)
   }
 
-  function fuzzyMatches(entry, query) {
-    return MenuModel.fuzzyMatches(entry, query, root.isVisible(entry))
+  // Abbreviations and typos ("sptfy", "termnial"): see MenuModel's tiers.
+  function fuzzyScore(entry, query) {
+    // Visibility costs more than the score, so it is asked only of hits.
+    var score = MenuModel.fuzzyScore(root.items, entry, query, true)
+    return score >= 0 && root.isVisible(entry) ? score : -1
   }
 
   // ---------------------------------------------------------------- nicknames
@@ -965,25 +968,26 @@ Item {
       var drilldownRows = []
       var used = Recents.scoreMap(root.recents, Date.now())
       var nickKey = root.nicknames[query.toLowerCase()] || ""
-      var fuzzyOk = query.length >= 4
 
       for (var i = 0; i < root.itemOrder.length; i++) {
         var entry = root.item(root.itemOrder[i])
         if (!entry || entry.id === "root") continue
         if (!root.isDescendantOf(entry.id, active)) continue
         var nick = nickKey !== "" && root.entryKey(entry) === nickKey && root.isVisible(entry)
-        var typo = false
+        var fuzzy = -1
         if (!nick && !root.matchesQuery(entry, query)) {
-          if (!fuzzyOk || !root.fuzzyMatches(entry, query)) continue
-          typo = true
+          fuzzy = root.fuzzyScore(entry, query)
+          if (fuzzy < 0) continue
         }
 
         var detail = root.parentPathFor(entry.id)
-        var row = root.displayRow(entry, detail, nick ? -1000000 : typo ? MenuModel.FUZZY_TIER * 1000 + entry.order : root.searchScore(entry, query))
+        var row = root.displayRow(entry, detail, nick ? -1000000000 : fuzzy >= 0 ? fuzzy : root.searchScore(entry, query))
         if (!nick) row.score -= Recents.boost(used[Recents.keyFor(row)])
         // Something used before joins the top group even from a deeper menu,
         // so a frequent app outranks a menu entry it merely shares letters with.
-        if (entry.parent === active || row.score < root.searchScore(entry, query)) currentRows.push(row)
+        // Abbreviation and typo hits never join the top group: they sort under
+        // every real match, wherever the entry lives.
+        if (fuzzy < 0 && (entry.parent === active || row.score < root.searchScore(entry, query))) currentRows.push(row)
         else drilldownRows.push(row)
       }
 
