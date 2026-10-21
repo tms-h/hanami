@@ -2748,7 +2748,7 @@ Item {
         property vector4d cardRect: Qt.vector4d(0, 0, width, height)
         property real radius: 0
         property real reach: 0
-        property real density: 0.55
+        property real density: 0.42
         property real scale: Style.space(80) / 100
         property vector4d tint: Qt.vector4d(root.petalColor.r, root.petalColor.g, root.petalColor.b, 1)
         property real bandFadeFrom: 0.35
