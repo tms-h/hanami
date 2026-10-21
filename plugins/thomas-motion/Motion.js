@@ -40,6 +40,7 @@ var glowPeak = 0.55      // glow opacity at its peak
 var glowRest = 0.22      // glow opacity at rest
 var sweepAlpha = 0.22    // light sweep band opacity (soft but visible)
 var sweepDelay = 60      // sweep starts once the card is readable (~50 ms)
+var sweepAngle = 35      // sweep travels top-left to bottom-right, this many degrees below horizontal
 
 // Timing
 var holdDelay = 60       // Alt+Tab: card shows once Tab is held this long
