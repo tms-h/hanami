@@ -1,0 +1,18 @@
+[package]
+name = "launcher-helper"
+version = "0.1.0"
+edition = "2021"
+description = "Resident file index, backdrop ranking and art fetching for the hanami launcher"
+
+[dependencies]
+ignore = "=0.4.23"
+image = { version = "=0.25.6", default-features = false, features = ["jpeg", "png"] }
+serde_json = "=1.0.140"
+memchr = "=2.8.3"
+ureq = "=2.12.1"
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4

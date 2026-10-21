@@ -1,0 +1,8 @@
+helper/target/
+# Third-party art: fetched with `launcher-helper fetch-art plugins/thomas.launcher`
+plugins/thomas.launcher/ganyu*.png
+plugins/thomas.launcher/kita.png
+plugins/thomas.launcher/art.jpg
+plugins/thomas.launcher/backdrops/*.jpg
+plugins/thomas.launcher/backdrops/*.png
+*.bak*
