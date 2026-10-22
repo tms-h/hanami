@@ -1,9 +1,10 @@
 //! fetch-art: download the third-party art the launcher uses (never committed
 //! to the repo) by Danbooru post id, and rebuild the exact files it loads.
 //!
-//!   backdrops/<id>.jpg   aenamiart scenery: the post's large file, cut to the
-//!                        16:3 strip the shipped band uses (offsets below); a
-//!                        backdrop not in that table gets `crop`'s calmest strip.
+//!   backdrops/<id>.jpg   aenamiart scenery: the post's original file, cut to the
+//!                        4:1 band strip from the top offsets below, lower part
+//!                        baked soft (backdrops::soft_tail); a backdrop not in
+//!                        that table gets `crop`'s calmest strip.
 //!   ganyu.png            minoa_(lastswallow) #5167421, background cut out.
 //!   ganyu_think.png      #5392244 cut out, 460 px wide at +35+8 on a 531x722 canvas.
 //!   ganyu_happy.png      #5424805, left 640x800 crop, cut out, 531 px wide at +0-48.
@@ -80,7 +81,7 @@ pub fn fetch_art_cmd(args: &[String]) -> Res<()> {
         let out = dir.join("backdrops").join(file);
         if id.is_empty() || file.is_empty() || !need(&out) { continue; }
         eprintln!("backdrop {id} ({})", b["artist"].as_str().unwrap_or("?"));
-        let src = post_image(id, true, &work)?;
+        let src = post_image(id, false, &work)?;
         match BAND_Y.iter().find(|(k, _)| *k == id) {
             Some((_, y)) => crate::backdrops::crop_at(&src, &out, *y)?,
             None => crate::backdrops::crop_cmd(&src.to_string_lossy(), &out.to_string_lossy())?,

@@ -346,6 +346,12 @@ Item {
     stdout: SplitParser { onRead: function(data) { backdropRank.collected += data } }
     onExited: root.applyRank(backdropRank.collected)
   }
+  // The one band recipe, shared with files-band.sh (GNOME Files) and the
+  // helper's backdrop strips (helper/src/backdrops.rs BAND): height = width x
+  // bandK, full strength down to bandFadeFrom, then a smoothstep fade to 0.
+  // The strips are cut at this same 4:1 shape with their lower part baked soft.
+  readonly property real bandK: 0.25
+  readonly property real bandFadeFrom: 0.4
   readonly property real bandOpacity: 0.62
   readonly property bool showBand: !root.dmenuActive
 
@@ -3157,12 +3163,12 @@ Item {
         x: card.borderLeft
         y: card.borderTop
         width: card.width - card.borderLeft - card.borderRight
-        height: Math.min(card.contentTopInset + root.headerHeight + Style.space(56), card.height - card.borderTop - card.borderBottom)
+        height: Math.min(Math.round(width * root.bandK), card.height - card.borderTop - card.borderBottom)
         property vector2d size: Qt.vector2d(width, height)
         property real radius: Math.max(0, root.cornerRadius - card.borderTop)
-        property real fadeFrom: 0.42
+        property real fadeFrom: root.bandFadeFrom
         property real bandAlpha: root.bandOpacity
-        property real bandAspect: 300 / 1600
+        property real bandAspect: root.bandK
         property var band: Image { id: bandImage; source: root.bandSource; asynchronous: true; smooth: true; visible: false }
         fragmentShader: Qt.resolvedUrl("shaders/band.frag.qsb")
       }

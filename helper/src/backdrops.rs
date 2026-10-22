@@ -1,7 +1,11 @@
 //! Launcher backdrops (port of the plugin's backdrops.py).
 //!
-//! crop: pick the calmest 16:3 window of a picture's sky (under the search text).
+//! crop: pick the calmest 4:1 window of a picture's sky (under the search text).
 //! rank: score each band against the wallpaper and theme palette, best first.
+//!
+//! A saved band is BAND_W x BAND_H, the same shape as the band Hanami and Files
+//! draw (height = width x BAND), so the band shows exactly the saved strip and
+//! never stretches or crops it. Its lower part is baked soft (see soft_tail).
 //!
 //! Palette match = 65% hue similarity (chroma-weighted 18-bin hue histogram,
 //! cosine) + 20% saturation closeness + 15% brightness closeness. The theme's
@@ -15,7 +19,18 @@ use std::path::{Path, PathBuf};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const BAND: f64 = 300.0 / 1600.0;
+/// Band height / width: the one band shape, shared with Menu.qml (bandK) and
+/// files-band.sh (K).
+const BAND: f64 = 0.25;
+const BAND_W: u32 = 1600;
+const BAND_H: u32 = (BAND_W as f64 * BAND) as u32;
+/// Soft tail: from SOFT_FROM down the strip the picture blends into a Gaussian
+/// blur of itself (sigma SOFT_SIGMA px at BAND_W), fully blurred by SOFT_TO. The
+/// band's alpha fades out from 40% down, so where alpha is low no sharp line
+/// (ground, haze, horizon) survives to show where the band ends.
+const SOFT_FROM: f64 = 0.30;
+const SOFT_TO: f64 = 0.65;
+const SOFT_SIGMA: f64 = 28.0;
 const VIDEO: [&str; 5] = ["mp4", "webm", "mkv", "mov", "gif"];
 
 /// Pillow's RGB -> HSV, as 0..1 floats of the 8-bit channels.
@@ -194,8 +209,7 @@ pub fn crop_cmd(src: &str, dst: &str) -> Res<()> {
     let (_, by, busy) = best.ok_or("picture too small")?;
     let y = (by as f64 * h as f64 / sh as f64) as u32;
     let band = image::imageops::crop_imm(&im, 0, y, w, (y + bh).min(h) - y).to_image();
-    let band = image::imageops::resize(&band, 1600, 300, FilterType::Lanczos3);
-    save_jpeg(&band, Path::new(dst), 90)?;
+    save_band(&band, Path::new(dst))?;
     println!("{{\"y\": {}, \"busy\": {}}}", num(round(y as f64 / h as f64, 3)), num(round(busy, 4)));
     Ok(())
 }
@@ -208,8 +222,64 @@ pub fn crop_at(src: &Path, dst: &Path, y_frac: f64) -> Res<()> {
     let bh = ((w as f64 * BAND) as u32).min(h);
     let y = ((y_frac * h as f64).round() as u32).min(h - bh);
     let band = image::imageops::crop_imm(&im, 0, y, w, bh).to_image();
-    let band = image::imageops::resize(&band, 1600, 300, FilterType::Lanczos3);
-    save_jpeg(&band, dst, 90)
+    save_band(&band, dst)
+}
+
+/// Scales a cut strip to the band's size, bakes the soft tail, saves it.
+fn save_band(strip: &RgbImage, dst: &Path) -> Res<()> {
+    let band = image::imageops::resize(strip, BAND_W, BAND_H, FilterType::Lanczos3);
+    save_jpeg(&soft_tail(&band), dst, 90)
+}
+
+/// Blends each row into a blurred copy of the band, by smoothstep weight from
+/// SOFT_FROM (sharp) to SOFT_TO (fully blurred) of the band's height.
+fn soft_tail(im: &RgbImage) -> RgbImage {
+    let blur = gauss_blur(im, SOFT_SIGMA);
+    let (w, h) = im.dimensions();
+    let mut out = im.clone();
+    for y in 0..h {
+        let t = ((y as f64 / (h - 1).max(1) as f64 - SOFT_FROM) / (SOFT_TO - SOFT_FROM)).clamp(0.0, 1.0);
+        let k = t * t * (3.0 - 2.0 * t);
+        if k == 0.0 {
+            continue;
+        }
+        for x in 0..w {
+            let (a, b) = (im.get_pixel(x, y).0, blur.get_pixel(x, y).0);
+            let p = std::array::from_fn(|c| (a[c] as f64 * (1.0 - k) + b[c] as f64 * k).round() as u8);
+            out.put_pixel(x, y, image::Rgb(p));
+        }
+    }
+    out
+}
+
+/// Separable Gaussian blur (radius 3 sigma), edges clamped so the border
+/// doesn't darken.
+fn gauss_blur(im: &RgbImage, sigma: f64) -> RgbImage {
+    let r = (3.0 * sigma).ceil() as i64;
+    let kern: Vec<f64> = (-r..=r).map(|i| (-(i * i) as f64 / (2.0 * sigma * sigma)).exp()).collect();
+    let sum: f64 = kern.iter().sum();
+    let (w, h) = (im.width() as i64, im.height() as i64);
+    let pass = |src: &[[f64; 3]], horiz: bool| -> Vec<[f64; 3]> {
+        let mut dst = vec![[0.0; 3]; src.len()];
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = [0.0; 3];
+                for (i, kv) in kern.iter().enumerate() {
+                    let d = i as i64 - r;
+                    let (sx, sy) = if horiz { ((x + d).clamp(0, w - 1), y) } else { (x, (y + d).clamp(0, h - 1)) };
+                    let p = src[(sy * w + sx) as usize];
+                    for c in 0..3 {
+                        acc[c] += p[c] * kv;
+                    }
+                }
+                dst[(y * w + x) as usize] = acc.map(|v| v / sum);
+            }
+        }
+        dst
+    };
+    let px: Vec<[f64; 3]> = im.pixels().map(|p| p.0.map(f64::from)).collect();
+    let out = pass(&pass(&px, true), false);
+    RgbImage::from_fn(w as u32, h as u32, |x, y| image::Rgb(out[(y as i64 * w + x as i64) as usize].map(|v| v.round() as u8)))
 }
 
 fn theme_hist(path: &str) -> Option<[f64; 18]> {
@@ -308,7 +378,7 @@ pub fn rank_cmd(args: &[String]) -> Res<()> {
         let m = 0.65 * hue
             + 0.2 * (1.0 - ((f.chroma - wf.chroma).abs() / 0.4).min(1.0))
             + 0.15 * (1.0 - ((f.light - wf.light).abs() / 0.5).min(1.0));
-        let small = image::imageops::resize(&im, 400, 75, FilterType::CatmullRom);
+        let small = image::imageops::resize(&im, 400, (400.0 * BAND) as u32, FilterType::CatmullRom);
         let calm = 1.0 - text_zone_mean(&edges(&small)) * 4.0;
         let row = format!(
             "{{\"id\": {}, \"match\": {}, \"hue\": {}, \"calm\": {}}}",

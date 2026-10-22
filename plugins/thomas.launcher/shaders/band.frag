@@ -16,10 +16,11 @@ float roundedAlpha(vec2 p, vec2 halfSize, float r) {
 }
 void main() {
     vec2 px = qt_TexCoord0 * size;
-    // Cover the band's width; centre the picture vertically if it is taller.
+    // The picture fills the band's width at its own shape (bandAspect = the
+    // strip's height / width = the band's), pinned to the top: a band cut short
+    // (a short card) shows the picture's sharp top, never a middle slice.
     float imgH = size.x * bandAspect;
-    float off = max(0.0, (imgH - size.y) * 0.5);
-    vec2 buv = vec2(px.x / size.x, (px.y + off) / max(imgH, size.y));
+    vec2 buv = vec2(px.x / size.x, px.y / max(imgH, 1.0));
     float fade = 1.0 - smoothstep(fadeFrom * size.y, size.y, px.y);
     // Only the top corners are rounded: extend the shape below the band.
     float corner = roundedAlpha(px - vec2(size.x * 0.5, size.y), vec2(size.x * 0.5, size.y), radius);
