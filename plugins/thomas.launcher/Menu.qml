@@ -2107,7 +2107,7 @@ Item {
       add("󰝰", "Show in folder", function() { root.recordRecent(row); root.openFile(path, true) }, "ctrl ↵")
       add("󰘔", "Open with…", function() { root.openWithList(row) }, "", { keepOpen: true })
       add("󰷈", "Open in editor", function() { root.recordRecent(row); root.leave(); root.execArgs(["omarchy-launch-editor", path]) })
-      add("󰆍", "Open terminal here", function() { root.leave(); root.execArgs(["setsid", "uwsm-app", "--", "xdg-terminal-exec", "--dir=" + (isDir ? path : root.dirOf(path))]) })
+      add("󰆍", "Open terminal here", function() { root.recordRecent(row); root.leave(); root.execArgs(["setsid", "uwsm-app", "--", "xdg-terminal-exec", "--dir=" + (isDir ? path : root.dirOf(path))]) })
       add("󰆏", "Copy path", function() { root.copyText(path, "Copied path") })
       add("󰆏", "Copy name", function() { root.copyText(row.label, "Copied name") })
       add("󰆏", "Copy file", function() {
