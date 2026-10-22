@@ -82,8 +82,9 @@ Item {
 
   // Test driver for a separate test copy of the shell (no real keyboard there):
   // feeds a key through the same handler the search box uses.
-  function testKey(name, ctrl, text) {
-    var ev = { key: Qt["Key_" + name], modifiers: ctrl ? Qt.ControlModifier : Qt.NoModifier, text: text || "", accepted: false }
+  function testKey(name, ctrl, text, shift) {
+    var mods = (ctrl ? Qt.ControlModifier : Qt.NoModifier) | (shift ? Qt.ShiftModifier : Qt.NoModifier)
+    var ev = { key: Qt["Key_" + name], modifiers: mods, text: text || "", accepted: false }
     keyCatcher.handleKey(ev)
     return ev.accepted ? "accepted" : "ignored"
   }
@@ -2105,11 +2106,11 @@ Item {
       var isDir = row.icon === "󰉋"   // FileSearch.icon's folder glyph
       add("󰏌", "Open", function() { root.recordRecent(row); root.openFile(path, false) }, "↵")
       add("󰝰", "Show in folder", function() { root.recordRecent(row); root.openFile(path, true) }, "ctrl ↵")
-      add("󰘔", "Open with…", function() { root.openWithList(row) }, "", { keepOpen: true })
-      add("󰷈", "Open in editor", function() { root.recordRecent(row); root.leave(); root.execArgs(["omarchy-launch-editor", path]) })
-      add("󰆍", "Open terminal here", function() { root.recordRecent(row); root.leave(); root.execArgs(["setsid", "uwsm-app", "--", "xdg-terminal-exec", "--dir=" + (isDir ? path : root.dirOf(path))]) })
-      add("󰆏", "Copy path", function() { root.copyText(path, "Copied path") })
-      add("󰆏", "Copy name", function() { root.copyText(row.label, "Copied name") })
+      add("󰘔", "Open with…", function() { root.openWithList(row) }, "", { keepOpen: true, keys: "ctrl+o" })
+      add("󰷈", "Open in editor", function() { root.recordRecent(row); root.leave(); root.execArgs(["omarchy-launch-editor", path]) }, "", { keys: "ctrl+e" })
+      add("󰆍", "Open terminal here", function() { root.recordRecent(row); root.leave(); root.execArgs(["setsid", "uwsm-app", "--", "xdg-terminal-exec", "--dir=" + (isDir ? path : root.dirOf(path))]) }, "", { keys: "ctrl+t" })
+      add("󰆏", "Copy path", function() { root.copyText(path, "Copied path") }, "", { keys: "ctrl+shift+c" })
+      add("󰆏", "Copy name", function() { root.copyText(row.label, "Copied name") }, "", { keys: "ctrl+shift+n" })
       add("󰆏", "Copy file", function() {
         root.execArgs(["bash", "-c", 'printf "file://%s\n" "$1" | wl-copy -t text/uri-list && notify-send -t 1500 "Copied file" "$2"', "_", path, row.label])
       })
@@ -2118,33 +2119,33 @@ Item {
         root.execArgs(["bash", "-c", 'gio trash -- "$1" && notify-send -t 2500 "Moved to trash" "$2"', "_", path, row.label])
         root.fileEntries = root.fileEntries.filter(function(e) { return e.path !== path })
         root.rebuildDisplay()
-      }, "", { danger: true })
+      }, "", { danger: true, keys: "ctrl+shift+backspace" })
     } else if (row.kind === "app") {
       add("󰏌", "Launch", function() { root.activateRow(row) }, "↵")
       add("󰏫", "Set nickname…", function() { root.nicknameList(row) }, root.nicknamesFor(Recents.keyFor(row)).join(", "), { keepOpen: true })
-      add("󰆏", "Copy name", function() { root.copyText(row.label, "Copied name") })
+      add("󰆏", "Copy name", function() { root.copyText(row.label, "Copied name") }, "", { keys: "ctrl+shift+n" })
       add("󰩹", "Uninstall…", function() {
         root.deleteTarget = { appId: row.appId, label: row.label }
         deleteConfirm.selectedIndex = 1
         root.deleteConfirmOpen = true
-      }, "del", { danger: true })
+      }, "", { danger: true, keys: "ctrl+shift+backspace" })
     } else if (row.kind === "chat") {
       add("󰭹", "Open chat", function() { root.activateRow(row) }, "↵")
       add("󰆍", "Continue in terminal", function() {
         root.recordRecent(row); root.leave()
         root.execShell("omarchy-launch-tui --app-id=org.omarchy.claude bash -c " + Util.shellQuote(root.agentCd + "exec claude --resume " + Util.shellQuote(row.target)))
-      })
+      }, "", { keys: "ctrl+t" })
       add("󰆏", "Copy last answer", function() {
         var h = root.historyEntry(row.target)
         var turns = h ? (h.turns || []) : []
         root.copyText(turns.length ? turns[turns.length - 1].answer : "", "Copied Claude's answer")
-      })
+      }, "", { keys: "ctrl+shift+c" })
       add("󰆴", "Delete chat", function() {
         root.forgetRecent(row)
         root.askHistory = root.askHistory.filter(function(h) { return h.id !== row.target })
         root.saveState()
         root.rebuildDisplay()
-      }, "", { danger: true })
+      }, "", { danger: true, keys: "ctrl+shift+backspace" })
     } else if (row.kind === "clip") {
       add("󰆒", "Paste", function() { root.pasteClip(row, false) }, "↵")
       add("󰆏", "Copy", function() { root.pasteClip(row, true) })
@@ -2158,16 +2159,16 @@ Item {
       })
     } else if (row.kind === "window") {
       add("󰖯", "Switch to window", function() { root.focusWindow(row.target) }, "↵")
-      add("󰆏", "Copy title", function() { root.copyText(row.label, "Copied title") })
+      add("󰆏", "Copy title", function() { root.copyText(row.label, "Copied title") }, "", { keys: "ctrl+shift+c" })
     } else if (row.kind === "search") {
       add(row.icon, String(row.action).indexOf("fill:") === 0 ? "Type a search" : "Search", function() { root.activateRow(row) }, "↵")
-      if (row.target) add("󰆏", "Copy link", function() { root.copyText(row.action, "Copied link") })
+      if (row.target) add("󰆏", "Copy link", function() { root.copyText(row.action, "Copied link") }, "", { keys: "ctrl+shift+c" })
       if (row.target) add("󰚩", "Ask Claude instead", function() { root.startAsk(row.target) })
-      add("󰏫", "Edit search keywords", function() { root.leave(); root.ensureUserSearches(true) })
+      add("󰏫", "Edit search keywords", function() { root.leave(); root.ensureUserSearches(true) }, "", { keys: "ctrl+e" })
     } else if (row.kind === "web") {
       add("󰖟", "Search the web", function() { root.activateRow(row) }, "↵")
       add("󰚩", "Ask Claude instead", function() { root.startAsk(row.target) })
-      add("󰏫", "Edit search keywords", function() { root.leave(); root.ensureUserSearches(true) })
+      add("󰏫", "Edit search keywords", function() { root.leave(); root.ensureUserSearches(true) }, "", { keys: "ctrl+e" })
     } else if (row.kind === "calc") {
       add("󰆏", "Copy answer", function() { root.activateRow(row) }, "↵")
       add("󰆏", "Copy sum", function() { root.copyText(row.detail.replace(/\s*=\s*$/, ""), "Copied sum") })
@@ -2185,7 +2186,7 @@ Item {
     } else if (row.kind === "action") {
       add("󰐊", "Run", function() { root.activateRow(row) }, "↵")
       add("󰏫", "Set nickname…", function() { root.nicknameList(row) }, root.nicknamesFor(Recents.keyFor(row)).join(", "), { keepOpen: true })
-      if (row.action && row.action.charAt(0) !== "@") add("󰆏", "Copy command", function() { root.copyText(row.action, "Copied command") })
+      if (row.action && row.action.charAt(0) !== "@") add("󰆏", "Copy command", function() { root.copyText(row.action, "Copied command") }, "", { keys: "ctrl+shift+c" })
     }
     if (root.isRecent(row)) add("󰅖", "Remove from Recent", function() { root.forgetRecent(row) })
     // On the empty query the card itself is the subject: its backdrop.
@@ -2262,6 +2263,46 @@ Item {
     root.actionsParent = null
     root.actionsFilter = ""
     root.actionsSerial += 1
+    return true
+  }
+
+  // Action shortcuts. An action's `keys` ("ctrl+e", "ctrl+shift+c") runs it
+  // from the open panel, and on the selected row straight from the search
+  // field without opening the panel (Raycast style). Ctrl always: plain
+  // letters type into the panel filter and the search field.
+  readonly property var keyNames: ({ [Qt.Key_Backspace]: "backspace" })
+
+  function eventKeys(event) {
+    if (!(event.modifiers & Qt.ControlModifier)) return ""
+    var name = event.key >= Qt.Key_A && event.key <= Qt.Key_Z ? String.fromCharCode(event.key).toLowerCase()
+      : root.keyNames[event.key] || ""
+    if (!name) return ""
+    return "ctrl+" + (event.modifiers & Qt.AltModifier ? "alt+" : "") + (event.modifiers & Qt.ShiftModifier ? "shift+" : "") + name
+  }
+
+  function keysHint(keys) {
+    return keys ? keys.replace(/\+/g, " ").replace("backspace", "⌫") : ""
+  }
+
+  function actionWithKeys(acts, keys) {
+    if (!keys) return null
+    for (var i = 0; i < acts.length; i++) if (acts[i].keys === keys) return acts[i]
+    return null
+  }
+
+  // From the search field: the row Ctrl+K would open the panel on. An action
+  // that keeps the panel open (Open with…) opens it first, then runs there.
+  function runRowKeys(keys) {
+    if (root.dmenuActive || root.answerOpen || displayModel.count === 0 || !keys) return false
+    var row = root.plainRow(displayModel.get(root.cursorActive ? root.selectedIndex : 0))
+    var act = root.actionWithKeys(root.actionsFor(row), keys)
+    if (!act) return false
+    if (act.keepOpen) {
+      root.openActions()
+      act = root.actionWithKeys(root.actionsItems, keys)
+      if (!act) return true
+    }
+    act.run()
     return true
   }
 
@@ -3250,7 +3291,11 @@ Item {
             } else if (event.key === Qt.Key_Up) root.stepActions(-1)
             else if (event.key === Qt.Key_Down || event.key === Qt.Key_Tab) root.stepActions(1)
             else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) root.runActionAt(root.actionsIndex)
-            else if (event.key === Qt.Key_Backspace) {
+            else if (root.actionWithKeys(root.actionsItems, root.eventKeys(event))) {
+              var keyed = root.actionWithKeys(root.actionsItems, root.eventKeys(event))
+              if (!keyed.keepOpen) root.closeActions()
+              keyed.run()
+            } else if (event.key === Qt.Key_Backspace) {
               if (root.actionsFilter) root.actionsFilter = root.actionsFilter.slice(0, -1)
               else root.actionsBack()
             } else if (event.text && event.text.length === 1 && event.text >= " " && !ctrlDown) {
@@ -3292,6 +3337,12 @@ Item {
               && !root.dmenuActive && !root.filterText) {
             var nth = root.recentIndex(event.key - Qt.Key_1)
             if (nth >= 0) { root.cursorActive = true; root.selectedIndex = nth; root.activateIndex(nth) }
+            event.accepted = true
+            return
+          }
+
+          // A row action's own shortcut (see eventKeys).
+          if (root.runRowKeys(root.eventKeys(event))) {
             event.accepted = true
             return
           }
@@ -4358,7 +4409,7 @@ Item {
               text: actRow.modelData.liveHint === "backdrop" ? root.backdropLabel()
                 : actRow.modelData.liveHint === "backdropAuto" ? (root.backdropChoice ? "" : "on")
                 : actRow.modelData.liveHint === "petals" ? root.petalModeNames[root.petalMode]
-                : actRow.modelData.hint || ""
+                : actRow.modelData.hint || root.keysHint(actRow.modelData.keys)
               color: actRow.current ? root.selectedText : root.foreground
               opacity: 0.45
               font.family: root.fontFamily
