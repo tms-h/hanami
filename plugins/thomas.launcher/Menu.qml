@@ -288,6 +288,22 @@ Item {
     return root.backdrops.length > 0 ? root.backdrops[0] : null
   }
   readonly property url bandSource: root.backdrop ? Qt.resolvedUrl("backdrops/" + root.backdrop.file) : ""
+  // Publish the band for GNOME Files (files-band.sh: ~/.cache/thomas-launcher/current-band.jpg
+  // plus the faded strip hanami-files.css draws). Debounced, so cycling Ctrl+K runs it once.
+  // A test copy only publishes into its own XDG_CONFIG_HOME, never the live files.
+  onBandSourceChanged: if (String(root.bandSource) !== "") bandPublishTimer.restart()
+  Timer {
+    id: bandPublishTimer
+    interval: 600
+    onTriggered: {
+      if (root.isTestCopy && !Quickshell.env("XDG_CONFIG_HOME")) return
+      if (bandPublish.running) { bandPublishTimer.restart(); return }
+      bandPublish.command = ["setpriv", "--pdeathsig", "KILL", root.pluginDir + "/files-band.sh",
+        decodeURIComponent(String(root.bandSource).replace(/^file:\/\//, ""))]
+      bandPublish.running = true
+    }
+  }
+  Process { id: bandPublish }
   function cycleBackdrop() {
     if (root.backdrops.length === 0) return
     var at = 0

@@ -20,7 +20,7 @@ A Raycast-style launcher for the [Omarchy](https://github.com/basecamp/omarchy) 
 - **Window switching** – open windows that match the query come first; Enter jumps to the running one.
 - **Inline answers** – a query ending in `?` (or Tab) asks Claude and the answer renders in the card; maths is calculated in place.
 - **File search** from a resident Rust index of `$HOME` (a few ms per query; no process per keystroke). A leading `/` searches files only.
-- **Scenery band** – a calm strip of a landscape painting behind the search bar, picked to match the wallpaper's palette and fading into the card.
+- **Scenery band** – a calm strip of a landscape painting behind the search bar, picked to match the wallpaper's palette and fading into the card. Whenever the band changes, `files-band.sh` publishes it (`~/.cache/thomas-launcher/current-band.jpg` plus a faded 72 px strip in `~/.config/gtk-4.0/hanami-band.png`) so GNOME Files can draw the same band across the top of its window.
 - **Ganyu reactions** – idle, thinking and happy poses with a short speech bubble.
 - **Ambient petals**, drawn by one shader in the theme's colour and capped at 60 fps. `Ctrl+K → Petals` cycles between *around card* (default: a soft ring that fades out about 150 px from the card), *band* (only through the scenery band), *screen* (about 25 across the whole screen) and *off*.
 - **Soft edges** – scrolling lists fade out at their top and bottom instead of being cut off.
