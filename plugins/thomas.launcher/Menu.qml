@@ -1098,6 +1098,14 @@ Item {
   // Spotlight-style instant answers that sit above the search matches:
   //   "…?"         → ask the default coding agent (Claude) the question
   //   math         → calculator; Enter copies the result
+  // Elide works on one line only: on text with line breaks Qt ignores it and
+  // draws every line, spilling over the rows and band around it. Pasted pages,
+  // chat questions and titles can carry breaks, so every single-line label
+  // shows them folded to spaces; the row keeps the original for its action.
+  function oneLine(text) {
+    return String(text === undefined || text === null ? "" : text).replace(/\s*[\r\n\u2028\u2029]+\s*/g, " ")
+  }
+
   function instantRow(kind, icon, label, detail, action) {
     return {
       itemId: "instant." + kind, kind: kind, icon: icon, iconFont: "",
@@ -3743,7 +3751,7 @@ Item {
                   id: labelText
                   textFormat: Text.PlainText
                   width: parent.width
-                  text: row.label
+                  text: root.oneLine(row.label)
                   color: row.hasCursor ? root.selectedText : root.foreground
                   font.family: root.fontFamily
                   font.pixelSize: row.isHero ? Style.font.display : Style.font.title
@@ -3756,7 +3764,7 @@ Item {
               Text {
                 id: detailText
                 textFormat: Text.PlainText
-                text: row.detail
+                text: root.oneLine(row.detail)
                 visible: (root.filterText || row.kind === "dmenu" || row.isHero || row.section === "recent") && row.detail.length > 0
                 width: Math.min(implicitWidth, row.width * 0.42)
                 anchors.right: hintText.visible ? hintText.left : trail.left
@@ -3990,7 +3998,7 @@ Item {
                 Text {
                   width: parent.width
                   textFormat: Text.PlainText
-                  text: previewPane.isClip ? (previewPane.isImage ? "Copied image" : "Copied text") : previewPane.path.slice(previewPane.path.lastIndexOf("/") + 1)
+                  text: previewPane.isClip ? (previewPane.isImage ? "Copied image" : "Copied text") : root.oneLine(previewPane.path.slice(previewPane.path.lastIndexOf("/") + 1))
                   color: root.foreground
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.title
@@ -4037,7 +4045,7 @@ Item {
                       anchors.left: metaKey.right
                       anchors.right: parent.right
                       textFormat: Text.PlainText
-                      text: modelData[1]
+                      text: root.oneLine(modelData[1])
                       color: root.foreground
                       opacity: 0.85
                       font.family: root.fontFamily
@@ -4327,7 +4335,7 @@ Item {
           height: actionsPanel.headH
           verticalAlignment: Text.AlignVCenter
           textFormat: Text.PlainText
-          text: root.actionsFilter ? root.actionsFilter : root.actionsTitle
+          text: root.oneLine(root.actionsFilter ? root.actionsFilter : root.actionsTitle)
           color: root.foreground
           opacity: root.actionsFilter ? 0.9 : 0.5
           font.family: root.fontFamily
@@ -4394,7 +4402,7 @@ Item {
               anchors.rightMargin: Style.space(8)
               anchors.verticalCenter: parent.verticalCenter
               textFormat: Text.PlainText
-              text: actRow.modelData.label
+              text: root.oneLine(actRow.modelData.label)
               color: actRow.ink
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
