@@ -153,6 +153,9 @@ Item {
     root.focusBefore = Hyprland.activeToplevel && Hyprland.activeToplevel.address ? String(Hyprland.activeToplevel.address) : ""
     root.previewCache = ({})
     root.prefetched = ({})
+    // Walk $HOME again in the background, so files made since the last open
+    // are found; the helper re-answers the current search when it lands.
+    if (fileHelper.running) fileHelper.write("reindex\n")
     focusProbe.running = true
   } else {
     if (!root.dmenuActive && root.applySerial !== root.requestSerial) root.handBackFocus()
@@ -1337,6 +1340,10 @@ Item {
   property int fileOnlyLimit: 40
   property var fileEntries: []
   property string fileWantedQuery: ""
+  // The query fileEntries answer, and the folder when the helper read one
+  // ("~/x/y/" lists that folder, like a file picker's path box).
+  property string fileEntriesQuery: ""
+  property string fileListingDir: ""
 
   function filesOnly(query) {
     return !root.dmenuActive && query.charAt(0) === "/"
@@ -1345,7 +1352,9 @@ Item {
   // What to hand fd for this query, or "" when files have no place here:
   // inside a submenu, on a question for Claude, or on a sum.
   function fileQueryFor(query, active) {
-    if (root.filesOnly(query)) return query.slice(1).trim()
+    // "/home/thomas/x/" or "/Work/x/" in the files-only view is a path: keep its
+    // leading "/" so the helper can read that folder; "/rec" stays a name.
+    if (root.filesOnly(query)) return query.slice(1).indexOf("/") >= 0 ? query : query.slice(1).trim()
     if (active !== "root" || query.length < 2) return ""
     if (/\?$/.test(query) || Calc.evaluate(query) || root.searchFor()) return ""
     // A conversion with a number ("100 aud in hkd") or a clock question is not a file.
@@ -1363,6 +1372,8 @@ Item {
   // $HOME; fd (one process per search) is the fallback if it is missing.
   property int fileSeq: 0
   property var fileIncoming: []
+  property string fileIncomingDir: ""
+  property string fileSentQuery: ""
   Process {
     id: fileHelper
     running: true
@@ -1376,9 +1387,13 @@ Item {
         if (rest.indexOf("CALC\t") === 0) { root.convertReply(seq, rest.slice(5)); return }
         if (rest.indexOf("PREVIEW\t") === 0) { root.previewReply(seq, rest.slice(8)); return }
         if (seq !== root.fileSeq) return
+        if (rest.indexOf("DIR\t") === 0) { root.fileIncomingDir = rest.slice(4); return }
         if (rest !== "END") { root.fileIncoming.push(rest); return }
         root.fileEntries = root.fileIncoming.map(FileSearch.parseLine).filter(function(e) { return e })
+        root.fileEntriesQuery = root.fileSentQuery
+        root.fileListingDir = root.fileIncomingDir
         root.fileIncoming = []
+        root.fileIncomingDir = ""
         if (root.opened && !root.answerOpen) root.rebuildDisplay()
       }
     }
@@ -1422,6 +1437,8 @@ Item {
     if (fileHelper.running) {
       root.fileSeq += 1
       root.fileIncoming = []
+      root.fileIncomingDir = ""
+      root.fileSentQuery = root.fileWantedQuery
       fileHelper.write("files\t" + root.fileSeq + "\t" + root.fileWantedQuery.replace(/[\t\n]/g, " ") + "\n")
       return
     }
@@ -1433,21 +1450,38 @@ Item {
     fileProc.running = true
   }
 
-  // Ranked against the current text even while fd is still working on it,
-  // so earlier results narrow as you type instead of flickering away.
+  // The helper ranks (see files.rs); when its answer is for this exact text,
+  // its order and tiers are used as they are. While a newer answer is on its
+  // way, the last one is re-ranked here against the current text, so results
+  // narrow as you type instead of flickering away.
+  //
+  // `limit` is the mixed view's few; it never hides what the query asks for:
+  // a folder listing shows the whole folder, a path or a name with an
+  // extension can only mean a file (full list), and exact name matches are
+  // always shown.
   function fileRows(text, limit) {
     if (!text) return []
     var home = Quickshell.env("HOME")
-    // Inside a match tier, files opened often and lately come first.
-    var used = Recents.scoreMap(root.recents, Date.now())
-    var ranked = FileSearch.rank(root.fileEntries, text).map(function(e, i) {
-      return { e: e, i: i, tier: FileSearch.tier(e.name, text, e.path), use: used["file:" + e.path] || 0 }
+    var fresh = text === root.fileEntriesQuery
+    var listing = fresh && root.fileListingDir !== ""
+    // Inside a match tier, files opened often and lately come first; a folder
+    // listing keeps its folders-then-name order.
+    var used = listing ? {} : Recents.scoreMap(root.recents, Date.now())
+    var source = fresh ? root.fileEntries : FileSearch.rank(root.fileEntries, text)
+    var ranked = source.map(function(e, i) {
+      var tier = fresh && e.tier !== null ? e.tier : FileSearch.tier(e.name, text, e.path)
+      return { e: e, i: i, tier: tier, use: used["file:" + e.path] || 0 }
     }).sort(function(a, b) {
       if (a.tier !== b.tier) return a.tier - b.tier
       if (a.use !== b.use) return b.use - a.use
       return a.i - b.i
-    }).slice(0, limit).map(function(d) { return d.e })
-    return ranked.map(function(e) {
+    })
+    var cap = limit
+    if (listing) cap = ranked.length
+    else if (FileSearch.isPath(text) || /\.[A-Za-z0-9]{1,8}$/.test(text.trim())) cap = Math.max(limit, root.fileOnlyLimit)
+    else while (cap < ranked.length && cap < root.fileOnlyLimit && ranked[cap].tier <= 1) cap++
+    return ranked.slice(0, cap).map(function(d) {
+      var e = d.e
       var row = root.instantRow("file", FileSearch.icon(e), e.name, FileSearch.location(e.path, home), "")
       row.itemId = "file." + e.path
       row.target = e.path
@@ -1478,6 +1512,8 @@ Item {
     }
     onExited: {
       root.fileEntries = fileProc.collected.split("\n").map(FileSearch.parseLine).filter(function(e) { return e })
+      root.fileEntriesQuery = ""   // fd's hits are re-ranked here (FileSearch.rank)
+      root.fileListingDir = ""
       if (root.fileWantedQuery && root.fileWantedQuery !== fileProc.query) root.startFileSearch()
       if (root.opened && !root.answerOpen) root.rebuildDisplay()
     }
