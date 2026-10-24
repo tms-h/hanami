@@ -57,7 +57,11 @@ function parseLine(line) {
   // fd prints directories with a trailing slash.
   var path = parts.slice(2).join("\t").replace(/\/+$/, "")
   if (!path) return null
-  return { mtime: Number(parts[0]) || 0, dir: parts[1] === "directory", path: path, name: baseName(path) }
+  // The helper sends "file:<tier>" / "directory:<tier>" (its ranking, see
+  // files.rs); fd's stat sends "regular file" / "directory" with no tier.
+  var kind = /^(.*?)(?::(\d+))?$/.exec(parts[1])
+  return { mtime: Number(parts[0]) || 0, dir: kind[1] === "directory", path: path, name: baseName(path),
+           tier: kind[2] !== undefined ? Number(kind[2]) : null }
 }
 
 // 0 = exact name, 1 = exact stem, 2 = prefix, 3 = starts a word, 4 = elsewhere.
@@ -83,12 +87,30 @@ function matches(name, query) {
   return re.test(name)
 }
 
+// "dotfiles rec": the last word is about the name, earlier words may name a
+// folder above it. Ranked FOLDER_WORDS below the same fit on the name alone
+// (as in files.rs), so the real folder beats junk whose name has both words.
+var FOLDER_WORDS = 2
+function folderWordsTier(e, query) {
+  var ts = terms(query)
+  if (ts.length < 2 || isPath(query)) return -1
+  var last = ts[ts.length - 1]
+  if (e.name.toLowerCase().indexOf(last) < 0) return -1
+  var parent = e.path.slice(0, e.path.length - e.name.length).toLowerCase()
+  var re = new RegExp(ts.slice(0, -1).map(escapeRegex).join(".*"))
+  return re.test(parent.replace(/^\/home\/[^\/]+/, "")) ? FOLDER_WORDS + tier(e.name, last, e.path) : -1
+}
+
 function rank(entries, query) {
   var scored = []
   for (var i = 0; i < entries.length; i++) {
     var e = entries[i]
-    if (!e || !matches(isPath(query) ? e.path : e.name, query)) continue
-    scored.push({ entry: e, tier: tier(e.name, query, e.path) })
+    if (!e) continue
+    if (matches(isPath(query) ? e.path : e.name, query)) scored.push({ entry: e, tier: tier(e.name, query, e.path) })
+    else {
+      var t = folderWordsTier(e, query)
+      if (t >= 0) scored.push({ entry: e, tier: t })
+    }
   }
   scored.sort(function(a, b) {
     if (a.tier !== b.tier) return a.tier - b.tier
@@ -121,5 +143,5 @@ function location(path, home) {
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { clean: clean, terms: terms, isPath: isPath, pattern: pattern, command: command, parseLine: parseLine, tier: tier, matches: matches, rank: rank, icon: icon, location: location }
+  module.exports = { folderWordsTier: folderWordsTier, clean: clean, terms: terms, isPath: isPath, pattern: pattern, command: command, parseLine: parseLine, tier: tier, matches: matches, rank: rank, icon: icon, location: location }
 }
