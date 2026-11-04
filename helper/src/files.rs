@@ -3,7 +3,12 @@
 //! Protocol (stdin/stdout, one request per line, every reply flushed):
 //!   files\t<seq>\t<query>   -> up to 40 lines "<seq>\t<mtime>\t<file|directory>\t<path>",
 //!                              then "<seq>\tEND"
-//!   reindex                 -> walk $HOME again in the background (no reply)
+//!   reindex                 -> bring the index up to date (no reply), in the
+//!                              background: apply the changes inotify saw
+//!                              (live.rs), or walk $HOME again when they cannot
+//!                              be followed exactly or the last walk is 30 min
+//!                              old; the newest files request is answered again
+//!                              once the index changed
 //!   calc\t<seq>\t<query>    -> one line "<seq>\tCALC\t<json>", json empty when the
 //!                              query is not a currency/time/unit conversion
 //!                              (see convert.rs)
@@ -16,9 +21,9 @@
 //! has a "/"); results rank by match tier, then newest first.
 
 use std::io::{BufRead, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Instant, UNIX_EPOCH};
 
 const EXCLUDES: [&str; 8] = ["node_modules", "__pycache__", "target", "venv", ".venv", "build", "_build", "dist"];
@@ -27,6 +32,8 @@ const LIMIT: usize = 40;
 /// guards against a pasted path to something like /usr/lib.
 const LIST_LIMIT: usize = 2000;
 const STALE_SECS: u64 = 20;
+/// With watches, a full walk on reindex once the last one is this old.
+const FULL_WALK_SECS: u64 = 30 * 60;
 /// Tier offset for a hit whose earlier words matched folders above it.
 const FOLDER_WORDS: u8 = 2;
 /// Hidden folders the walk of $HOME skips but where Thomas keeps files he edits
@@ -55,10 +62,14 @@ pub(crate) fn lowercase_append(s: &str, out: &mut String) {
 }
 
 struct Index {
-    entries: Option<Arc<Table>>,
+    entries: Option<Arc<RwLock<Table>>>,
+    /// When the last full walk landed.
     built: Instant,
     /// Bumped by every finished walk.
     generation: u64,
+    /// Watches that keep `entries` exact between walks (None: walk on every
+    /// reindex and when 20 s stale, as before).
+    live: Option<crate::live::Live>,
 }
 
 struct Shared {
@@ -73,18 +84,11 @@ struct Shared {
     last: Mutex<Option<(String, String, u64)>>,
 }
 
-fn walk(home: &PathBuf) -> Table {
-    // Test hook: a fixed index, so two builds can be compared row for row.
-    if let Ok(snap) = std::env::var("LAUNCHER_HELPER_SNAPSHOT") {
-        return crate::tree::load_snapshot(&snap).unwrap_or_default();
-    }
-    let mut builder = ignore::WalkBuilder::new(home);
-    for d in DOT_ROOTS {
-        let p = home.join(d);
-        if p.is_dir() {
-            builder.add(p);
-        }
-    }
+/// The walk's rules, for a walk rooted at `root`: the full walk, one folder
+/// listed again, or a new folder walked (live.rs). With a sink, every folder
+/// that passes is watched before the walk reads it.
+fn rules(root: &Path, home: &Path, sink: Option<Arc<crate::live::Sink>>, only: Option<std::collections::HashSet<Box<[u8]>>>) -> ignore::WalkBuilder {
+    let mut builder = ignore::WalkBuilder::new(root);
     let config = home.join(".config");
     builder
         .hidden(true)
@@ -95,13 +99,149 @@ fn walk(home: &PathBuf) -> Table {
         .parents(true)
         .add_custom_ignore_filename(".fdignore")
         .follow_links(false)
-        .threads(4)
-        .filter_entry(move |e| match e.file_name().to_str() {
-            Some(n) if EXCLUDES.contains(&n) => false,
-            Some(n) if DOT_EXCLUDES.contains(&n) => e.path().parent() != Some(config.as_path()),
-            _ => true,
+        .filter_entry(move |e| {
+            // A partial listing (live.rs): just these names.
+            if only.as_ref().is_some_and(|o| !o.contains(e.file_name().as_encoded_bytes())) {
+                return false;
+            }
+            let keep = match e.file_name().to_str() {
+                Some(n) if EXCLUDES.contains(&n) => false,
+                Some(n) if DOT_EXCLUDES.contains(&n) => e.path().parent() != Some(config.as_path()),
+                _ => true,
+            };
+            if keep && e.file_type().is_some_and(|t| t.is_dir()) {
+                if let Some(s) = &sink {
+                    s.watch(e.path());
+                }
+            }
+            keep
         });
+    builder
+}
+
+fn dot_roots(home: &Path) -> Vec<PathBuf> {
+    DOT_ROOTS.iter().map(|d| home.join(d)).collect()
+}
+
+fn walk(home: &PathBuf, sink: Option<Arc<crate::live::Sink>>) -> Table {
+    let mut builder = rules(home, home, sink, None);
+    for p in dot_roots(home) {
+        if p.is_dir() {
+            builder.add(p);
+        }
+    }
+    builder.threads(4);
     crate::tree::walk_into_table(builder.build_parallel(), home)
+}
+
+/// An entry's mtime as the walk records it (seconds, 0 before 1970).
+pub(crate) fn mtime_of(m: &std::fs::Metadata) -> i64 {
+    m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn entry_row(e: &ignore::DirEntry) -> (i64, bool) {
+    match e.metadata() {
+        Ok(m) => (mtime_of(&m), m.is_dir()),
+        Err(_) => (0, false),
+    }
+}
+
+/// The walk rules for live.rs's updates.
+struct FileRules<'a> {
+    home: &'a Path,
+}
+
+impl crate::live::Rules for FileRules<'_> {
+    fn list(&self, dir: &Path, only: Option<&std::collections::HashSet<Box<[u8]>>>) -> Option<Vec<crate::live::Row>> {
+        if !std::fs::symlink_metadata(dir).ok()?.is_dir() {
+            return None;
+        }
+        let mut rows = Vec::new();
+        for e in rules(dir, self.home, None, only.cloned()).max_depth(Some(1)).build().flatten() {
+            if e.depth() != 1 || e.path().to_str().is_none() {
+                continue;
+            }
+            let Some(name) = e.file_name().to_str() else { continue };
+            let (m, d) = entry_row(&e);
+            rows.push((name.to_string(), m, d));
+        }
+        Some(rows)
+    }
+
+    fn walk(&self, dir: &Path, sink: &Arc<crate::live::Sink>, f: &mut dyn FnMut(usize, &Path, &str, i64, bool, bool)) {
+        for e in rules(dir, self.home, Some(Arc::clone(sink)), None).build().flatten() {
+            let Some(path) = e.path().to_str() else { continue };
+            let path = Path::new(path.trim_end_matches('/'));
+            let name = if e.depth() == 0 { path.file_name().and_then(|n| n.to_str()) } else { e.file_name().to_str() };
+            let Some(name) = name else { continue };
+            let (m, d) = entry_row(&e);
+            f(e.depth(), path, name, m, d, e.file_type().is_some_and(|t| t.is_dir()));
+        }
+    }
+}
+
+/// The worker's apply step (live::spawn): bring `table` up to date, bump the
+/// generation, and re-answer the last query if a launcher open asked for it.
+fn worker_apply(shared: &Arc<Shared>, table: &Arc<RwLock<Table>>, a: &mut crate::live::Applier, kicked: bool, last_kick: &mut Option<Instant>) {
+    if kicked {
+        *last_kick = Some(Instant::now());
+    }
+    let t0 = Instant::now();
+    let rules = FileRules { home: &shared.home };
+    let current = |idx: &Index| idx.entries.as_ref().is_some_and(|e| Arc::ptr_eq(e, table));
+    match crate::live::refresh(table, a, &shared.home, &rules) {
+        Ok(0) => {}
+        Ok(n) => {
+            eprintln!("launcher-helper: applied {n} changes in {} us", t0.elapsed().as_micros());
+            let mut idx = shared.index.lock().unwrap();
+            if !current(&idx) {
+                return;
+            }
+            idx.generation += 1;
+            let generation = idx.generation;
+            drop(idx);
+            // Removed and added entries are garbage the next walk reclaims.
+            let churn = {
+                let t = table.read().unwrap();
+                t.churn() > 20_000usize.max(t.len() / 8)
+            };
+            if churn {
+                start_walk(shared);
+            }
+            // A query answered before these changes (the launcher just
+            // opened) is answered again; idle-time applies stay silent.
+            if last_kick.is_some_and(|k| k.elapsed().as_secs() < 60) {
+                reanswer(shared, generation);
+            }
+            // The plan's maps (a big folder's children) were freed in this
+            // thread's malloc arena: hand those pages back.
+            unsafe { libc::malloc_trim(0) };
+        }
+        Err(crate::live::Need::Walk) => {
+            eprintln!("launcher-helper: changes need a full walk");
+            let mut idx = shared.index.lock().unwrap();
+            if current(&idx) {
+                // Stale watches cost kernel memory for nothing: stop them now.
+                idx.live = None;
+            }
+            drop(idx);
+            start_walk(shared);
+        }
+    }
+}
+
+/// Answer the newest files request again if it was answered from an index
+/// older than `generation`.
+fn reanswer(shared: &Arc<Shared>, generation: u64) {
+    let stale = shared.last.lock().unwrap().clone().filter(|l| l.2 != 0 && l.2 < generation);
+    if let Some((seq, q, _)) = stale {
+        if let Ok(g) = answer(shared, &shared.out, &seq, &q) {
+            let mut last = shared.last.lock().unwrap();
+            if last.as_ref().map(|l| l.0 == seq).unwrap_or(false) {
+                *last = Some((seq, q, g));
+            }
+        }
+    }
 }
 
 fn start_walk(shared: &Arc<Shared>) {
@@ -111,30 +251,39 @@ fn start_walk(shared: &Arc<Shared>) {
     let shared = Arc::clone(shared);
     std::thread::spawn(move || {
         let t0 = Instant::now();
-        let entries = walk(&shared.home);
+        // Test hook: a fixed index, so two builds can be compared row for row.
+        let snapshot = std::env::var("LAUNCHER_HELPER_SNAPSHOT").ok();
+        let roots = crate::live::Roots { home: &shared.home, extra: dot_roots(&shared.home) };
+        let sink = if snapshot.is_some() || std::env::var_os("LAUNCHER_HELPER_NO_WATCH").is_some() { None } else { crate::live::setup(&roots) };
+        let entries = match &snapshot {
+            Some(s) => crate::tree::load_snapshot(s).unwrap_or_default(),
+            None => walk(&shared.home, sink.clone()),
+        };
+        let applier = sink.and_then(|s| crate::live::finish(s, &entries, &shared.home));
         eprintln!(
-            "launcher-helper: walked {} entries in {} ms ({} KB index)",
+            "launcher-helper: walked {} entries in {} ms ({} KB index, {})",
             entries.len(),
             t0.elapsed().as_millis(),
-            entries.bytes() / 1024
+            entries.bytes() / 1024,
+            if applier.is_some() { "watched" } else { "not watched" }
         );
+        let table = Arc::new(RwLock::new(entries));
+        let live = applier.and_then(|a| {
+            let (sh, tb) = (Arc::clone(&shared), Arc::clone(&table));
+            let mut last_kick = None;
+            crate::live::spawn(a, move |a, kicked| worker_apply(&sh, &tb, a, kicked, &mut last_kick))
+        });
         let mut idx = shared.index.lock().unwrap();
-        idx.entries = Some(Arc::new(entries));
+        idx.entries = Some(table);
+        // The old watches (and their worker) go with the old index.
+        idx.live = live;
         idx.built = Instant::now();
         idx.generation += 1;
         let generation = idx.generation;
         drop(idx);
         shared.walking.store(false, Ordering::SeqCst);
         shared.ready.notify_all();
-        let stale = shared.last.lock().unwrap().clone().filter(|l| l.2 != 0 && l.2 < generation);
-        if let Some((seq, q, _)) = stale {
-            if let Ok(g) = answer(&shared, &shared.out, &seq, &q) {
-                let mut last = shared.last.lock().unwrap();
-                if last.as_ref().map(|l| l.0 == seq).unwrap_or(false) {
-                    *last = Some((seq, q, g));
-                }
-            }
-        }
+        reanswer(&shared, generation);
         // The walk's per-path temporaries are freed by now; hand the pages back.
         unsafe { libc::malloc_trim(0) };
     });
@@ -644,11 +793,13 @@ fn answer(shared: &Arc<Shared>, out: &crate::preview::Out, seq: &str, q: &str) -
         while idx.entries.is_none() {
             idx = shared.ready.wait(idx).unwrap();
         }
-        if idx.built.elapsed().as_secs() >= STALE_SECS {
+        // Watched: the worker keeps it fresh (and re-answers after a change).
+        if idx.live.is_none() && idx.built.elapsed().as_secs() >= STALE_SECS {
             start_walk(shared);
         }
         (Arc::clone(idx.entries.as_ref().unwrap()), idx.generation)
     };
+    let entries = entries.read().unwrap();
     let mut o = out.lock().unwrap();
     let mut path = String::new();
     for (id, tier) in query(&entries, q, &home) {
@@ -673,7 +824,7 @@ pub fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // Shared with the preview workers, so whole lines never interleave.
     let out: crate::preview::Out = Arc::new(Mutex::new(BufWriter::new(std::io::stdout())));
     let shared = Arc::new(Shared {
-        index: Mutex::new(Index { entries: None, built: Instant::now(), generation: 0 }),
+        index: Mutex::new(Index { entries: None, built: Instant::now(), generation: 0, live: None }),
         ready: Condvar::new(),
         walking: AtomicBool::new(false),
         home,
@@ -708,8 +859,24 @@ pub fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 o.flush()?;
             }
             // Sent when the launcher opens: files made since the last walk get found.
-            // A walk already running is not doubled (start_walk).
-            Some("reindex") => start_walk(&shared),
+            // Watched: apply what changed. Otherwise (or when that cannot be
+            // exact) walk; a walk already running is not doubled (start_walk).
+            Some("reindex") => {
+                let idx = shared.index.lock().unwrap();
+                match &idx.live {
+                    // Edits inotify never reports (writes through mmap) are
+                    // picked up by a full walk at most every 30 minutes.
+                    Some(_) if idx.built.elapsed().as_secs() >= FULL_WALK_SECS => {
+                        drop(idx);
+                        start_walk(&shared);
+                    }
+                    Some(live) => live.kick(),
+                    None => {
+                        drop(idx);
+                        start_walk(&shared);
+                    }
+                }
+            }
             Some("preview") => {
                 let seq = parts.next().unwrap_or("0");
                 previews.preview(seq, parts.next().unwrap_or(""));
@@ -941,5 +1108,353 @@ mod tests {
         assert!(folder_of("/rec", home).is_none());
         assert!(folder_of("videos/rec", "/nonexistent").is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ------------------------------------------------- kept-fresh index (live.rs)
+    use std::collections::{HashMap, HashSet};
+
+    fn build_live(home: &PathBuf) -> (RwLock<Table>, Option<crate::live::Applier>) {
+        let roots = crate::live::Roots { home, extra: dot_roots(home) };
+        let sink = crate::live::setup(&roots);
+        let t = walk(home, sink.clone());
+        let live = sink.and_then(|s| crate::live::finish(s, &t, home));
+        (RwLock::new(t), live)
+    }
+
+    /// Every entry as (path, mtime, folder), sorted: what any reply is made of.
+    fn dump(t: &Table) -> Vec<(String, i64, bool)> {
+        let mut v: Vec<_> = t.ids().map(|i| (t.path(i), t.mtime(i), t.is_dir(i))).collect();
+        v.sort();
+        v
+    }
+
+    /// Replies as the files command prints them (minus the seq).
+    fn replies(t: &Table, home: &str, qs: &[&str]) -> Vec<String> {
+        let mut out = Vec::new();
+        for q in qs {
+            for (id, tier) in query(t, q, home) {
+                out.push(format!("{q}\t{}\t{}:{tier}\t{}", t.mtime(id), if t.is_dir(id) { "directory" } else { "file" }, t.path(id)));
+            }
+            out.push(format!("{q}\tEND"));
+        }
+        out
+    }
+
+    const QUERIES: [&str; 12] = ["a", "txt", "rec", "sub", "docs/", "d1/", "x y", "keep", "ΣΑΣ", "/", "a sub", "note"];
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+        fn pick<'a, T>(&mut self, v: &'a [T]) -> Option<&'a T> {
+            if v.is_empty() {
+                None
+            } else {
+                Some(&v[self.below(v.len())])
+            }
+        }
+    }
+
+    /// Everything on disk under `dir` (hidden and excluded too): (path, folder).
+    fn on_disk(dir: &Path, out: &mut Vec<(PathBuf, bool)>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let d = std::fs::symlink_metadata(&p).map(|m| m.is_dir()).unwrap_or(false);
+            out.push((p.clone(), d));
+            if d {
+                on_disk(&p, out);
+            }
+        }
+    }
+
+    const NAMES: [&str; 18] = [
+        "a.txt", "Rec.md", ".hid", "x y.txt", "note.log", "keep.log", "ΣΑΣ.md", "sub", "Docs", "d1", "secret1", "ignored_dir", "a_sub-rec.txt", "node_modules", "build", "README", "z", "AB.TXT",
+    ];
+
+    fn set_mtime(p: &Path, secs: i64) {
+        let t = if secs >= 0 { UNIX_EPOCH + std::time::Duration::from_secs(secs as u64) } else { UNIX_EPOCH - std::time::Duration::from_secs((-secs) as u64) };
+        if let Ok(f) = std::fs::File::options().read(true).open(p) {
+            let _ = f.set_modified(t);
+        }
+    }
+
+    /// One random file operation under `home`. Returns a label.
+    fn random_op(r: &mut Rng, home: &Path) -> &'static str {
+        let mut all = Vec::new();
+        on_disk(home, &mut all);
+        let dirs: Vec<PathBuf> = std::iter::once(home.to_path_buf()).chain(all.iter().filter(|e| e.1).map(|e| e.0.clone())).collect();
+        let files: Vec<PathBuf> = all.iter().filter(|e| !e.1).map(|e| e.0.clone()).collect();
+        let sub: Vec<PathBuf> = dirs[1..].to_vec();
+        let name = |r: &mut Rng| format!("{}{}", r.pick(&NAMES).unwrap(), if r.below(3) == 0 { r.below(4).to_string() } else { String::new() });
+        match r.below(100) {
+            0..=19 => {
+                let d = r.pick(&dirs).unwrap().clone();
+                let p = d.join(name(r));
+                let _ = std::fs::write(&p, "x");
+                "create file"
+            }
+            20..=31 => {
+                let d = r.pick(&dirs).unwrap().clone();
+                let p = d.join(name(r));
+                if std::fs::create_dir(&p).is_ok() && r.below(2) == 0 {
+                    let _ = std::fs::write(p.join(name(r)), "y");
+                    let _ = std::fs::create_dir_all(p.join("deep/er"));
+                    let _ = std::fs::write(p.join("deep/er/rec.txt"), "z");
+                }
+                "create folder"
+            }
+            32..=41 => {
+                if let Some(f) = r.pick(&files) {
+                    let _ = std::fs::remove_file(f);
+                }
+                "delete file"
+            }
+            42..=47 => {
+                if let Some(d) = r.pick(&sub) {
+                    let _ = std::fs::remove_dir_all(d);
+                }
+                "delete folder"
+            }
+            48..=59 => {
+                if let (Some(f), Some(d)) = (r.pick(&files).cloned(), r.pick(&dirs).cloned()) {
+                    let _ = std::fs::rename(&f, d.join(name(r)));
+                }
+                "rename/move file"
+            }
+            60..=67 => {
+                if let (Some(s), Some(d)) = (r.pick(&sub).cloned(), r.pick(&dirs).cloned()) {
+                    if !d.starts_with(&s) {
+                        let _ = std::fs::rename(&s, d.join(name(r)));
+                    }
+                }
+                "move folder"
+            }
+            68..=79 => {
+                let all_p: Vec<PathBuf> = all.iter().map(|e| e.0.clone()).collect();
+                if let Some(p) = r.pick(&all_p) {
+                    let secs = match r.below(10) {
+                        0 => 7_000_000_000,
+                        1 => -5,
+                        _ => 1_600_000_000 + r.below(100_000_000) as i64,
+                    };
+                    set_mtime(p, secs);
+                }
+                "set mtime"
+            }
+            80..=86 => {
+                if let Some(f) = r.pick(&files) {
+                    use std::io::Write;
+                    if let Ok(mut h) = std::fs::OpenOptions::new().append(true).open(f) {
+                        let _ = h.write_all(b"more");
+                    }
+                    // Seconds-granular mtime: make the edit visible.
+                    set_mtime(f, 1_700_000_000 + r.below(1_000_000) as i64);
+                    if r.below(2) == 0 {
+                        // Atomic save: write a temp file beside it, rename it over.
+                        let tmp = f.with_file_name(format!(".{}.tmp", f.file_name().unwrap().to_string_lossy()));
+                        let _ = std::fs::write(&tmp, "saved");
+                        set_mtime(&tmp, 1_650_000_000 + r.below(1_000_000) as i64);
+                        let _ = std::fs::rename(&tmp, f);
+                        return "atomic save";
+                    }
+                }
+                "edit file"
+            }
+            87..=90 => {
+                // Folders made inside excluded names (and in ~/.config/chromium).
+                let base = r.pick(&dirs).unwrap().clone();
+                let ex = ["node_modules", "target", "build", ".venv"][r.below(4)];
+                let p = base.join(ex).join(name(r));
+                let _ = std::fs::create_dir_all(&p);
+                let _ = std::fs::write(p.join("f.txt"), "");
+                let c = home.join(".config/chromium/Default");
+                let _ = std::fs::create_dir_all(&c);
+                let _ = std::fs::write(c.join(name(r)), "");
+                "make inside excluded"
+            }
+            91..=93 => {
+                // Swap a file for a folder of the same name (and back).
+                if let Some(f) = r.pick(&files).cloned() {
+                    let _ = std::fs::remove_file(&f);
+                    let _ = std::fs::create_dir(&f);
+                    let _ = std::fs::write(f.join("inner.txt"), "");
+                }
+                "file to folder"
+            }
+            94..=95 => {
+                // New or edited ignore file: needs a full walk.
+                let d = r.pick(&dirs).unwrap().clone();
+                let f = if r.below(2) == 0 { ".ignore" } else { ".fdignore" };
+                let pat = ["*.md\n", "sub*/\n", "!keep.log\n*.log\n", "d1\n", "Docs/secret*\n"][r.below(5)];
+                let _ = std::fs::write(d.join(f), pat);
+                "ignore file"
+            }
+            96 => {
+                // A missing walk root appears (or goes).
+                let p = home.join(".claude/skills");
+                if p.exists() {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else {
+                    let _ = std::fs::create_dir_all(&p);
+                    let _ = std::fs::write(p.join("rec.md"), "");
+                }
+                "walk root"
+            }
+            _ => {
+                // A burst in one folder: many names at once.
+                let d = r.pick(&dirs).unwrap().clone();
+                for i in 0..40 {
+                    let _ = std::fs::write(d.join(format!("burst{i}.txt")), "");
+                }
+                "burst"
+            }
+        }
+    }
+
+    fn seed_home(home: &Path) {
+        for d in ["Work/d1", "Work/Docs", "Videos/sub", ".config/hypr", ".config/chromium", ".local/bin", ".claude/notes", ".hidden/x", "node_modules/pkg"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        for f in ["Work/a.txt", "Work/d1/rec.md", "Work/Docs/secret1", "Videos/sub/x y.txt", ".config/hypr/a.conf", ".local/bin/rec", ".claude/notes/note.md", ".hidden/x/a.txt", "node_modules/pkg/a.txt", "Work/keep.log", "Work/z.log"] {
+            std::fs::write(home.join(f), "").unwrap();
+        }
+        std::fs::write(home.join("Work/.ignore"), "*.log\n!keep.log\nignored_dir/\n").unwrap();
+        std::fs::write(home.join("Videos/.fdignore"), "sub*/deep\nsecret*\n").unwrap();
+    }
+
+    #[test]
+    fn kept_fresh_index_matches_fresh_walk() {
+        let home = std::env::temp_dir().join(format!("lh-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        seed_home(&home);
+        let hs = home.to_str().unwrap().to_string();
+        let rules = FileRules { home: &home };
+        let (mut t, mut live) = build_live(&home);
+        assert!(live.is_some(), "watches set up");
+        let seed: u64 = std::env::var("LH_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0x9E37_79B9_7F4A_7C15);
+        let target: usize = std::env::var("LH_OPS").ok().and_then(|s| s.parse().ok()).unwrap_or(600);
+        let mut r = Rng(seed);
+        let (mut ops, mut batches, mut walks, mut mismatches) = (0, 0, 0, 0);
+        let mut kinds: HashMap<&str, usize> = HashMap::new();
+        while ops < target {
+            for _ in 0..1 + r.below(12) {
+                *kinds.entry(random_op(&mut r, &home)).or_default() += 1;
+                ops += 1;
+            }
+            batches += 1;
+            match crate::live::refresh(&t, live.as_mut().unwrap(), &home, &rules) {
+                Ok(_) => {}
+                Err(crate::live::Need::Walk) => {
+                    walks += 1;
+                    (t, live) = build_live(&home);
+                    assert!(live.is_some());
+                }
+            }
+            let (fresh, _) = (walk(&home, None), ());
+            let (a, b) = (dump(&t.read().unwrap()), dump(&fresh));
+            let same = a == b && replies(&t.read().unwrap(), &hs, &QUERIES) == replies(&fresh, &hs, &QUERIES);
+            if !same {
+                mismatches += 1;
+                let extra: Vec<_> = a.iter().filter(|x| !b.contains(x)).take(5).collect();
+                let missing: Vec<_> = b.iter().filter(|x| !a.contains(x)).take(5).collect();
+                eprintln!("batch {batches}: kept-fresh has {extra:?}, fresh walk has {missing:?}");
+                // Carry on from a fresh index so later batches test again.
+                (t, live) = build_live(&home);
+            }
+        }
+        eprintln!("live test: {ops} ops in {batches} batches, {walks} full walks, {mismatches} mismatches, ops {kinds:?}, {} entries at end", t.read().unwrap().len());
+        drop(live);
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(mismatches, 0);
+    }
+
+    /// The real $HOME: kept-fresh index vs a fresh walk, every `LH_SECS`
+    /// seconds for `LH_ROUNDS` rounds (see the loop for how a file rewritten
+    /// during the fresh walk is told apart from a real mismatch).
+    #[test]
+    #[ignore]
+    fn kept_fresh_index_matches_real_home() {
+        let home = PathBuf::from(std::env::var("HOME").unwrap());
+        let rounds: usize = std::env::var("LH_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(10);
+        let secs: u64 = std::env::var("LH_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
+        let rules = FileRules { home: &home };
+        let hs = home.to_str().unwrap().to_string();
+        let (mut t, mut live) = build_live(&home);
+        assert!(live.is_some(), "watches set up");
+        let (mut raw, mut real, mut walks, mut changes) = (0, 0, 0, 0);
+        for round in 0..rounds {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            // A row the fresh walk and the index disagree on is a race when
+            // the index matches the disk right after (a file rewritten while
+            // the fresh walk ran); it is a mismatch only when it stays wrong
+            // in 3 tries in a row.
+            let mut suspects: Option<HashSet<String>> = None;
+            for tries in 0..3 {
+                match crate::live::refresh(&t, live.as_mut().unwrap(), &home, &rules) {
+                    Ok(n) => changes += n,
+                    Err(_) => {
+                        walks += 1;
+                        (t, live) = build_live(&home);
+                    }
+                }
+                let fresh = walk(&home, None);
+                let (a, b) = (dump(&t.read().unwrap()), dump(&fresh));
+                if a == b && replies(&t.read().unwrap(), &hs, &QUERIES) == replies(&fresh, &hs, &QUERIES) {
+                    suspects = None;
+                    break;
+                }
+                if tries == 0 {
+                    raw += 1;
+                }
+                let bs: HashSet<_> = b.iter().collect();
+                let as_: HashSet<_> = a.iter().collect();
+                let diff: HashSet<String> = a.iter().filter(|x| !bs.contains(x)).chain(b.iter().filter(|x| !as_.contains(x))).map(|x| x.0.clone()).collect();
+                // Check each against the disk, after taking in what changed meanwhile.
+                if crate::live::refresh(&t, live.as_mut().unwrap(), &home, &rules).is_err() {
+                    walks += 1;
+                    (t, live) = build_live(&home);
+                }
+                let now: HashMap<String, (i64, bool)> = dump(&t.read().unwrap()).into_iter().map(|(p, m, d)| (p, (m, d))).collect();
+                let in_fresh: HashSet<&str> = b.iter().map(|x| x.0.as_str()).collect();
+                let differ = diff.len();
+                let bad: HashSet<String> = diff
+                    .into_iter()
+                    .filter(|p| {
+                        let truth = std::fs::symlink_metadata(p).ok().map(|m| (mtime_of(&m), m.is_dir()));
+                        match now.get(p) {
+                            // Indexed: must match the disk, and the fresh walk must list it.
+                            Some(&v) => truth != Some(v) || !in_fresh.contains(p.as_str()),
+                            // Not indexed but on disk and walked: missing.
+                            None => truth.is_some() && in_fresh.contains(p.as_str()),
+                        }
+                    })
+                    .collect();
+                eprintln!("round {round} try {tries}: {differ} paths differ, {} not explained by a change during the walk: {:?}", bad.len(), bad.iter().take(4).collect::<Vec<_>>());
+                let keep = match suspects.take() {
+                    None => bad,
+                    Some(prev) => prev.intersection(&bad).cloned().collect(),
+                };
+                if keep.is_empty() {
+                    break;
+                }
+                suspects = Some(keep);
+            }
+            if let Some(s) = suspects {
+                eprintln!("round {round}: mismatch on {:?}", s.iter().take(8).collect::<Vec<_>>());
+                real += 1;
+            }
+            eprintln!("round {round}: {} entries, {changes} changes applied so far", t.read().unwrap().len());
+        }
+        eprintln!("real home: {rounds} rounds x {secs} s, {changes} changes applied, {walks} full walks, {raw} first-try differences, {real} mismatches");
+        assert_eq!(real, 0);
     }
 }

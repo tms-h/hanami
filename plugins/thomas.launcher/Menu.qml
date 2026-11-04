@@ -159,8 +159,9 @@ Item {
     root.focusBefore = Hyprland.activeToplevel && Hyprland.activeToplevel.address ? String(Hyprland.activeToplevel.address) : ""
     root.previewCache = ({})
     root.prefetched = ({})
-    // Walk $HOME again in the background, so files made since the last open
-    // are found; the helper re-answers the current search when it lands.
+    // Bring the helper's file index up to date, so files made since the last
+    // open are found: it applies the changes its folder watches saw, or walks
+    // $HOME again (and re-answers the current search) when it cannot.
     if (fileHelper.running) fileHelper.write("reindex\n")
     focusProbe.running = true
     if (root.clipStale) {

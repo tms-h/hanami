@@ -16,6 +16,7 @@ mod art;
 mod backdrops;
 mod convert;
 mod files;
+mod live;
 mod preview;
 mod tree;
 
