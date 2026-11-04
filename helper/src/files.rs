@@ -18,7 +18,6 @@
 use std::io::{BufRead, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Instant, UNIX_EPOCH};
 
@@ -37,53 +36,19 @@ const DOT_ROOTS: [&str; 4] = [".config", ".local/bin", ".claude/notes", ".claude
 /// would only crowd real matches.
 const DOT_EXCLUDES: [&str; 6] = ["chromium", "chromium-headless", "discord", "Codex", "Grok Bot", "google-chrome"];
 
-/// One walked path. Text lives in the table's two shared buffers (paths, and
-/// lowercase names), so 250k entries cost two allocations, not half a million.
-/// Lowercase full paths are made on the fly for the rare "/" queries.
-#[derive(Clone, Copy)]
-struct Span {
-    path: u32,
-    path_len: u32,
-    name: u32,
-    name_len: u32,
-    mtime: i64,
-    dir: bool,
-}
+use crate::tree::Table;
 
-#[derive(Default)]
-struct Table {
-    paths: String,
-    names: String,
-    spans: Vec<Span>,
-}
-
-impl Table {
-    fn push(&mut self, path: &str, mtime: i64, dir: bool) {
-        let name = path.rfind('/').map(|i| &path[i + 1..]).unwrap_or(path).to_lowercase();
-        self.spans.push(Span {
-            path: self.paths.len() as u32,
-            path_len: path.len() as u32,
-            name: self.names.len() as u32,
-            name_len: name.len() as u32,
-            mtime,
-            dir,
-        });
-        self.paths.push_str(path);
-        self.names.push_str(&name);
-    }
-    fn path(&self, s: &Span) -> &str {
-        &self.paths[s.path as usize..(s.path + s.path_len) as usize]
-    }
-    fn name_lc(&self, s: &Span) -> &str {
-        &self.names[s.name as usize..(s.name + s.name_len) as usize]
-    }
-}
-
-fn lowercase_into(s: &str, out: &mut String) {
+pub(crate) fn lowercase_into(s: &str, out: &mut String) {
     out.clear();
+    lowercase_append(s, out);
+}
+
+/// lowercase_into without clearing `out` first.
+pub(crate) fn lowercase_append(s: &str, out: &mut String) {
     if s.is_ascii() {
+        let at = out.len();
         out.push_str(s);
-        out.make_ascii_lowercase();
+        out[at..].make_ascii_lowercase();
     } else {
         out.extend(s.chars().flat_map(char::to_lowercase));
     }
@@ -109,7 +74,10 @@ struct Shared {
 }
 
 fn walk(home: &PathBuf) -> Table {
-    let (tx, rx) = mpsc::channel::<(String, i64, bool)>();
+    // Test hook: a fixed index, so two builds can be compared row for row.
+    if let Ok(snap) = std::env::var("LAUNCHER_HELPER_SNAPSHOT") {
+        return crate::tree::load_snapshot(&snap).unwrap_or_default();
+    }
     let mut builder = ignore::WalkBuilder::new(home);
     for d in DOT_ROOTS {
         let p = home.join(d);
@@ -133,41 +101,7 @@ fn walk(home: &PathBuf) -> Table {
             Some(n) if DOT_EXCLUDES.contains(&n) => e.path().parent() != Some(config.as_path()),
             _ => true,
         });
-    builder.build_parallel().run(|| {
-        let tx = tx.clone();
-        let home_root = home.clone();
-        Box::new(move |res| {
-            let Ok(e) = res else { return ignore::WalkState::Continue };
-            // $HOME itself is not a result; the extra roots (~/.config...) are.
-            if e.depth() == 0 && e.path() == home_root.as_path() {
-                return ignore::WalkState::Continue;
-            }
-            let Some(path) = e.path().to_str() else { return ignore::WalkState::Continue };
-            let path = path.trim_end_matches('/').to_string();
-            let (mtime, dir) = match e.metadata() {
-                Ok(m) => (
-                    m.modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0),
-                    m.is_dir(),
-                ),
-                Err(_) => (0, false),
-            };
-            let _ = tx.send((path, mtime, dir));
-            ignore::WalkState::Continue
-        })
-    });
-    drop(tx);
-    let mut t = Table::default();
-    for (p, m, d) in rx {
-        t.push(&p, m, d);
-    }
-    t.paths.shrink_to_fit();
-    t.names.shrink_to_fit();
-    t.spans.shrink_to_fit();
-    t
+    crate::tree::walk_into_table(builder.build_parallel(), home)
 }
 
 fn start_walk(shared: &Arc<Shared>) {
@@ -179,10 +113,10 @@ fn start_walk(shared: &Arc<Shared>) {
         let t0 = Instant::now();
         let entries = walk(&shared.home);
         eprintln!(
-            "launcher-helper: walked {} entries in {} ms ({} KB text)",
-            entries.spans.len(),
+            "launcher-helper: walked {} entries in {} ms ({} KB index)",
+            entries.len(),
             t0.elapsed().as_millis(),
-            (entries.paths.len() + entries.names.len()) / 1024
+            entries.bytes() / 1024
         );
         let mut idx = shared.index.lock().unwrap();
         idx.entries = Some(Arc::new(entries));
@@ -239,21 +173,38 @@ fn in_order(hay: &str, finders: &[memchr::memmem::Finder]) -> bool {
     true
 }
 
+/// in_order's greedy scan on bytes: how many leading terms fit, in order, and
+/// where the last fitted one ends.
+fn greedy(hay: &[u8], finders: &[memchr::memmem::Finder]) -> (usize, usize) {
+    let mut at = 0;
+    for (k, f) in finders.iter().enumerate() {
+        match f.find(&hay[at..]) {
+            Some(i) => at += i + f.needle().len(),
+            None => return (k, at),
+        }
+    }
+    (finders.len(), at)
+}
+
 /// "_", "-" and "." runs become one space, as in FileSearch.js.
+/// Works on bytes: the three marks are ASCII, so no UTF-8 sequence is split.
 fn spaced_into(s: &str, out: &mut String) {
     out.clear();
+    let mut v = std::mem::take(out).into_bytes();
     let mut run = false;
-    for c in s.chars() {
-        if matches!(c, '.' | '_' | '-') {
+    for &b in s.as_bytes() {
+        if matches!(b, b'.' | b'_' | b'-') {
             if !run {
-                out.push(' ');
+                v.push(b' ');
             }
             run = true;
         } else {
-            out.push(c);
+            v.push(b);
             run = false;
         }
     }
+    // Only ASCII bytes were swapped or dropped, whole, so `v` is still UTF-8.
+    *out = String::from_utf8(v).unwrap_or_default();
 }
 
 /// Name without its last extension (JS: lower.replace(/\.[^.]+$/, "")).
@@ -265,35 +216,67 @@ fn stem(lower: &str) -> &str {
 }
 
 /// True when `needle` starts `hay` or starts a word in it (JS: (" " + hay).indexOf(" " + needle) >= 0).
-fn starts_word(hay: &str, needle: &str) -> bool {
-    hay.starts_with(needle) || memchr::memmem::find_iter(hay.as_bytes(), needle.as_bytes()).any(|i| i > 0 && hay.as_bytes()[i - 1] == b' ')
+/// `needle` is prebuilt once per query (same non-overlapping scan as memmem::find_iter).
+fn starts_word(hay: &str, needle: &memchr::memmem::Finder) -> bool {
+    hay.as_bytes().starts_with(needle.needle()) || needle.find_iter(hay.as_bytes()).any(|i| i > 0 && hay.as_bytes()[i - 1] == b' ')
 }
 
 /// How well a name fits one needle:
 /// 0 = exact name, 1 = exact stem, 2 = prefix, 3 = starts a word, 4 = elsewhere.
 fn name_tier(lower: &str, needle: &str, buf: &mut String) -> u8 {
+    name_tier_with(lower, &memchr::memmem::Finder::new(needle.as_bytes()), buf)
+}
+
+/// name_tier with the needle's finder built once per query, not per hit.
+fn name_tier_with(lower: &str, finder: &memchr::memmem::Finder, buf: &mut String) -> u8 {
+    name_tier_upto(lower, finder, buf, 4).unwrap_or(4)
+}
+
+fn has_marks(s: &str) -> bool {
+    memchr::memchr3(b'.', b'_', b'-', s.as_bytes()).is_some()
+}
+
+/// name_tier, but None as soon as the tier is known to be above `max` (the
+/// hit could not make the list). A name with no "._-" is its own spaced form,
+/// so it is not copied.
+fn name_tier_upto(lower: &str, finder: &memchr::memmem::Finder, buf: &mut String, max: u8) -> Option<u8> {
+    // Terms come from a str, so the needle is valid UTF-8.
+    let needle = std::str::from_utf8(finder.needle()).unwrap_or_default();
     if lower == needle {
-        return 0;
+        return Some(0);
     }
     let st = stem(lower);
     if st == needle {
-        return 1;
+        return (max >= 1).then_some(1);
     }
-    spaced_into(st, buf);
-    if *buf == needle {
-        return 1;
+    if has_marks(st) {
+        spaced_into(st, buf);
+        if *buf == needle {
+            return (max >= 1).then_some(1);
+        }
+    }
+    if max < 2 {
+        return None;
     }
     if lower.starts_with(needle) {
-        return 2;
+        return Some(2);
     }
-    spaced_into(lower, buf);
-    if buf.starts_with(needle) {
-        return 2;
+    let spaced: &str = if has_marks(lower) {
+        spaced_into(lower, buf);
+        buf
+    } else {
+        lower
+    };
+    if spaced.starts_with(needle) {
+        return Some(2);
     }
-    if starts_word(buf, needle) {
-        return 3;
+    if max < 3 {
+        return None;
     }
-    4
+    if starts_word(spaced, finder) {
+        return Some(3);
+    }
+    (max >= 4).then_some(4)
 }
 
 /// Tier of one hit. Every query reads the same way: the last thing typed is
@@ -338,8 +321,8 @@ fn tier(name_lc: &str, path_lc: &str, needle: &str, is_path: bool, buf: &mut Str
     name_tier(name_lc, needle, buf)
 }
 
-/// Matching hits as (index, tier), best first, at most LIMIT.
-fn query(t: &Table, q: &str, home: &str) -> Vec<(usize, u8)> {
+/// Matching hits as (id, tier), best first, at most LIMIT.
+fn query(t: &Table, q: &str, home: &str) -> Vec<(u32, u8)> {
     let ts = terms(q);
     if ts.is_empty() {
         return Vec::new();
@@ -347,44 +330,208 @@ fn query(t: &Table, q: &str, home: &str) -> Vec<(usize, u8)> {
     let finders: Vec<memchr::memmem::Finder> = ts.iter().map(|x| memchr::memmem::Finder::new(x.as_bytes())).collect();
     let is_path = clean(q).contains('/');
     let needle = ts.join(" ");
-    let last = ts.last().unwrap().as_str();
-    let last_finder = memchr::memmem::Finder::new(last.as_bytes());
+    let last_finder = finders.last().unwrap();
+    let needle_finder = memchr::memmem::Finder::new(needle.as_bytes());
     let mut buf = String::new();
-    let mut path_lc = String::new();
-    let mut hits: Vec<(u8, i64, usize)> = Vec::new();
-    for (i, sp) in t.spans.iter().enumerate() {
-        let name = t.name_lc(sp);
-        if is_path {
-            lowercase_into(t.path(sp), &mut path_lc);
-            // A folder's path ends in "/" too, so "curtin/" finds ~/Work/curtin itself.
-            if sp.dir {
-                path_lc.push('/');
+    let mut hits: Vec<(u8, i64, u32)> = Vec::new();
+    let mut cut = Cut::new();
+    if is_path {
+        // The path is head (its folder, shared by siblings) + tail ("/" + name).
+        // in_order is greedy and memmem finds leftmost hits, so the terms that
+        // fit wholly in the head fit at the same places in the whole path; that
+        // (count, end) is worked out once per folder. The next term can only
+        // start in the head's last len-1 bytes or later, so just that short
+        // stretch plus the tail is searched per entry.
+        let n = finders.len();
+        // As in tier(): the needle without trailing "/" and its last segment.
+        let tail_text = needle.trim_end_matches('/');
+        let (tail_empty, needle_slash) = (tail_text.is_empty(), needle.ends_with('/'));
+        let seg = tail_text.rsplit('/').next().unwrap_or(tail_text);
+        let mut memo: Vec<(u64, u32, u32)> = vec![(u64::MAX, 0, 0); 256];
+        let mut s: Vec<u8> = Vec::new();
+        let mut path_lc = String::new();
+        let mut name = String::new();
+        t.each_head_lc(|id, head, key, sep| {
+            let slot = &mut memo[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize];
+            if slot.0 != key {
+                let (k, at) = greedy(head.as_bytes(), &finders);
+                *slot = (key, k as u32, at as u32);
             }
-            if in_order(&path_lc, &finders) {
+            let (k, at) = (slot.1 as usize, slot.2 as usize);
+            lowercase_into(t.name_orig_pub(id), &mut name);
+            let dir = t.is_dir(id);
+            let name = &name;
+            let tail = |out: &mut Vec<u8>| {
+                if sep {
+                    out.push(b'/');
+                }
+                out.extend_from_slice(name.as_bytes());
+                // A folder's path ends in "/" too, so "curtin/" finds ~/Work/curtin itself.
+                if dir {
+                    out.push(b'/');
+                }
+            };
+            let hit = k == n || {
+                let from = at.max(head.len().saturating_sub(finders[k].needle().len() - 1));
+                s.clear();
+                s.extend_from_slice(&head.as_bytes()[from..]);
+                tail(&mut s);
+                greedy(&s, &finders[k..]).0 == n - k
+            };
+            if hit {
+                // tier() gives 10+ when the name cannot hold the last segment
+                // (see its "videos/rec" case): skip such a hit, before its path
+                // is built, once the list's worst is below 10.
+                let m = -t.mtime(id);
+                let Some(max) = max_tier(cut, m, id) else { return };
+                if max < 10 && (tail_empty || (!needle_slash && (seg.is_empty() || !t.name_lc(id).contains(seg)))) {
+                    return;
+                }
+                let mut full = std::mem::take(&mut path_lc).into_bytes();
+                full.clear();
+                full.extend_from_slice(head.as_bytes());
+                tail(&mut full);
+                path_lc = String::from_utf8(full).unwrap_or_default();
                 let p = path_lc.trim_end_matches('/');
-                hits.push((tier(name, p, &needle, true, &mut buf), -sp.mtime, i));
+                hits.push((tier(t.name_lc(id), p, &needle, true, &mut buf), -t.mtime(id), id));
+                keep_best(&mut hits, &mut cut);
             }
-            continue;
+        });
+    } else {
+        // Every hit's name holds the first term (all terms match in order) or,
+        // for the folder-words case, the last one: one SIMD scan of the names
+        // buffer per term finds those entries, and only they are checked.
+        let mut cand = Vec::new();
+        t.containing(&finders[0], &mut cand);
+        if ts.len() > 1 {
+            let mut more = Vec::new();
+            t.containing(last_finder, &mut more);
+            cand = merge_sorted(&cand, &more);
         }
-        if in_order(name, &finders) {
-            hits.push((tier(name, "", &needle, false, &mut buf), -sp.mtime, i));
-        } else if ts.len() > 1 && last_finder.find(name.as_bytes()).is_some() {
-            // "dotfiles rec": earlier words name a folder above (below $HOME), the last one the file.
-            let path = t.path(sp);
-            let parent = path.strip_prefix(home).unwrap_or(path);
-            let parent = &parent[..parent.len().saturating_sub(name.len())];
-            lowercase_into(parent, &mut path_lc);
-            if in_order(&path_lc, &finders[..finders.len() - 1]) {
-                hits.push((FOLDER_WORDS + name_tier(name, last, &mut buf), -sp.mtime, i));
+        let mut path = String::new();
+        let mut path_lc = String::new();
+        let mut folders = crate::tree::PathCache::new(false);
+        for id in cand {
+            let name = t.name_lc(id);
+            if in_order(name, &finders) {
+                let m = -t.mtime(id);
+                let Some(max) = max_tier(cut, m, id) else { continue };
+                if let Some(tr) = name_tier_upto(name, &needle_finder, &mut buf, max) {
+                    hits.push((tr, m, id));
+                    keep_best(&mut hits, &mut cut);
+                }
+            } else if ts.len() > 1 && last_finder.find(name.as_bytes()).is_some() {
+                // "dotfiles rec": earlier words name a folder above (below $HOME), the last one the file.
+                let m = -t.mtime(id);
+                let max = match max_tier(cut, m, id) {
+                    Some(x) if x >= FOLDER_WORDS => x - FOLDER_WORDS,
+                    _ => continue,
+                };
+                folders.path_into(t, id, &mut path);
+                let parent = path.strip_prefix(home).unwrap_or(&path);
+                let parent = &parent[..parent.len().saturating_sub(name.len())];
+                lowercase_into(parent, &mut path_lc);
+                if in_order(&path_lc, &finders[..finders.len() - 1]) {
+                    if let Some(tr) = name_tier_upto(name, last_finder, &mut buf, max) {
+                        hits.push((FOLDER_WORDS + tr, m, id));
+                        keep_best(&mut hits, &mut cut);
+                    }
+                }
             }
         }
     }
-    if hits.len() > LIMIT {
-        hits.select_nth_unstable(LIMIT);
-        hits.truncate(LIMIT);
+    trim_ties(&mut hits);
+    // Ties on (tier, mtime) go by full path, so every walk gives one order (the
+    // id is walk order, which differs between walker threads run to run).
+    let mut folders = crate::tree::PathCache::new(false);
+    let mut ranked: Vec<(u8, i64, String, u32)> = hits
+        .into_iter()
+        .map(|(tr, m, id)| {
+            let mut p = String::new();
+            folders.path_into(t, id, &mut p);
+            (tr, m, p, id)
+        })
+        .collect();
+    ranked.sort_unstable_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    ranked.truncate(LIMIT);
+    ranked.into_iter().map(|h| (h.3, h.0)).collect()
+}
+
+/// The hit list's cut so far: the LIMIT-th best (tier, -mtime) once a trim
+/// has run, and the length that triggers the next trim.
+#[derive(Clone, Copy)]
+struct Cut {
+    key: Option<(u8, i64)>,
+    next: usize,
+}
+
+impl Cut {
+    fn new() -> Self {
+        Cut { key: None, next: 64 * LIMIT }
     }
-    hits.sort_unstable();
-    hits.into_iter().map(|h| (h.2, h.0)).collect()
+}
+
+/// Keep the best LIMIT by (tier, -mtime) plus every hit tied with the
+/// LIMIT-th (the path decides among those later). Returns that boundary.
+fn trim_ties(hits: &mut Vec<(u8, i64, u32)>) -> Option<(u8, i64)> {
+    if hits.len() <= LIMIT {
+        return None;
+    }
+    hits.select_nth_unstable_by_key(LIMIT - 1, |h| (h.0, h.1));
+    let b = (hits[LIMIT - 1].0, hits[LIMIT - 1].1);
+    hits.retain(|h| (h.0, h.1) <= b);
+    Some(b)
+}
+
+/// Bound the hit list: past `cut.next` hits, trim it (trim_ties). Hits tied
+/// at the boundary stay, so the trigger doubles if ties alone fill it.
+#[inline]
+fn keep_best(hits: &mut Vec<(u8, i64, u32)>, cut: &mut Cut) {
+    if hits.len() >= cut.next {
+        if let Some(b) = trim_ties(hits) {
+            cut.key = Some(b);
+        }
+        cut.next = (64 * LIMIT).max(2 * hits.len());
+    }
+}
+
+/// The highest tier a hit with this -mtime could have and still make the
+/// list; None when no tier could. At least LIMIT hits already have
+/// (tier, -mtime) <= the boundary, so a hit strictly above it is never shown;
+/// one equal to it is kept for the path tie-break.
+#[inline]
+fn max_tier(cut: Cut, m: i64, _id: u32) -> Option<u8> {
+    match cut.key {
+        None => Some(u8::MAX),
+        Some((ct, cm)) if m <= cm => Some(ct),
+        Some((ct, _)) => ct.checked_sub(1),
+    }
+}
+
+/// Union of two ascending id lists, ascending, no repeats.
+fn merge_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                out.push(a[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(b[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
 }
 
 /// A query that names a real folder ("~/Work/x/", "/etc/", "Work/curtin/rec")
@@ -503,9 +650,11 @@ fn answer(shared: &Arc<Shared>, out: &crate::preview::Out, seq: &str, q: &str) -
         (Arc::clone(idx.entries.as_ref().unwrap()), idx.generation)
     };
     let mut o = out.lock().unwrap();
-    for (i, tier) in query(&entries, q, &home) {
-        let e = &entries.spans[i];
-        writeln!(o, "{seq}\t{}\t{}:{tier}\t{}", e.mtime, if e.dir { "directory" } else { "file" }, entries.path(e))?;
+    let mut path = String::new();
+    for (id, tier) in query(&entries, q, &home) {
+        path.clear();
+        entries.path_into(id, &mut path);
+        writeln!(o, "{seq}\t{}\t{}:{tier}\t{path}", entries.mtime(id), if entries.is_dir(id) { "directory" } else { "file" })?;
     }
     writeln!(o, "{seq}\tEND")?;
     o.flush()?;
@@ -514,6 +663,12 @@ fn answer(shared: &Arc<Shared>, out: &crate::preview::Out, seq: &str, q: &str) -
 }
 
 pub fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    // Blocks of 256 KB and up (the index's buffers, the walk's folder map,
+    // big hit lists) get their own mapping and go back to the kernel when
+    // freed. glibc's default raises this bar after each big free, so every
+    // reindex left those blocks in the walker threads' arenas and RSS crept
+    // up walk after walk (48 -> 95 MB over 20 reindexes; flat with this).
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024) };
     let home = PathBuf::from(std::env::var("HOME")?);
     // Shared with the preview workers, so whole lines never interleave.
     let out: crate::preview::Out = Arc::new(Mutex::new(BufWriter::new(std::io::stdout())));
@@ -612,15 +767,15 @@ mod tests {
     }
 
     fn table(paths: &[(&str, bool)]) -> Table {
-        let mut t = Table::default();
+        let mut b = crate::tree::Builder::default();
         for (p, d) in paths {
-            t.push(p, 0, *d);
+            b.push(p, 0, *d);
         }
-        t
+        b.finish()
     }
 
     fn found(t: &Table, q: &str) -> Vec<String> {
-        query(t, q, "/h").into_iter().map(|(i, _)| t.path(&t.spans[i]).to_string()).collect()
+        query(t, q, "/h").into_iter().map(|(i, _)| t.path(i)).collect()
     }
 
     #[test]
@@ -635,6 +790,130 @@ mod tests {
         assert_eq!(found(&t, "jane videos")[0], "/h/Work/jane-street-dotfiles/videos");
         // $HOME itself never counts as a folder word.
         assert!(found(&t, "h rec").is_empty());
+    }
+
+    /// The old "/" scan: lowercase every full path, in_order over all of it.
+    fn slash_reference(t: &Table, q: &str) -> Vec<(u32, u8)> {
+        let ts = terms(q);
+        let finders: Vec<_> = ts.iter().map(|x| memchr::memmem::Finder::new(x.as_bytes())).collect();
+        let needle = ts.join(" ");
+        let mut hits = Vec::new();
+        t.each_path_lc(|id, p| {
+            if t.is_dir(id) {
+                p.push('/');
+            }
+            if in_order(p, &finders) {
+                hits.push((tier(t.name_lc(id), p.trim_end_matches('/'), &needle, true, &mut String::new()), -t.mtime(id), id));
+            }
+        });
+        hits.sort_by_key(|h: &(u8, i64, u32)| (h.0, h.1, t.path(h.2)));
+        hits.truncate(LIMIT);
+        hits.into_iter().map(|h| (h.2, h.0)).collect()
+    }
+
+    /// The old name scan: every entry, full tier, no early cut.
+    fn name_reference(t: &Table, q: &str, home: &str) -> Vec<(u32, u8)> {
+        let ts = terms(q);
+        let finders: Vec<_> = ts.iter().map(|x| memchr::memmem::Finder::new(x.as_bytes())).collect();
+        let needle = ts.join(" ");
+        let last = ts.last().unwrap().as_str();
+        let mut hits = Vec::new();
+        for id in t.ids() {
+            let name = t.name_lc(id);
+            if in_order(name, &finders) {
+                hits.push((name_tier(name, &needle, &mut String::new()), -t.mtime(id), id));
+            } else if ts.len() > 1 && name.contains(last) {
+                let path = t.path(id);
+                let parent = path.strip_prefix(home).unwrap_or(&path);
+                let parent = parent[..parent.len().saturating_sub(name.len())].to_lowercase();
+                if in_order(&parent, &finders[..finders.len() - 1]) {
+                    hits.push((FOLDER_WORDS + name_tier(name, last, &mut String::new()), -t.mtime(id), id));
+                }
+            }
+        }
+        hits.sort_by_key(|h: &(u8, i64, u32)| (h.0, h.1, t.path(h.2)));
+        hits.truncate(LIMIT);
+        hits.into_iter().map(|h| (h.2, h.0)).collect()
+    }
+
+    #[test]
+    fn ties_do_not_depend_on_walk_order() {
+        // The same entries walked in two orders (as two walker threads might
+        // reach them), with thousands of equal (tier, mtime) hits.
+        let mut rows = vec![("/h/A".to_string(), true), ("/h/B".to_string(), true)];
+        for i in 0..3000 {
+            rows.push((format!("/h/{}/menu{}.qml", if i % 2 == 0 { "A" } else { "B" }, i % 7), false));
+            rows.push((format!("/h/{}/x{i}menu", if i % 3 == 0 { "A" } else { "B" }), false));
+        }
+        let build = |order: &[(String, bool)]| {
+            let mut b = crate::tree::Builder::default();
+            for (p, d) in order {
+                b.push(p, 5, *d);
+            }
+            b.finish()
+        };
+        let mut rev = rows.clone();
+        rev[2..].reverse();
+        let (t1, t2) = (build(&rows), build(&rev));
+        for q in ["menu", "menu qml", "a menu", "h/a/", "x1"] {
+            assert_eq!(found(&t1, q), found(&t2, q), "query {q:?}");
+        }
+    }
+
+    #[test]
+    fn early_cut_keeps_the_same_best_rows() {
+        // Far more hits than the 2,560 that trigger a cut, with tied mtimes.
+        let mut b = crate::tree::Builder::default();
+        let words = ["a", "ab", "a_b", "b-a.txt", "xa", "a.md", "rec", "a rec", "Ab", "ba_a"];
+        for d in 0..60 {
+            let dir = format!("/h/dir{}{}", d, words[d % words.len()]);
+            b.push(&dir, (d % 7) as i64, true);
+            for i in 0..120 {
+                b.push(&format!("{dir}/{}{}", words[(i * 7 + d) % words.len()], i % 13), ((i * 31 + d) % 50) as i64, false);
+            }
+        }
+        let t = b.finish();
+        for q in ["a", "ab", "a b", "dir a", "dir1 rec", "b", "a.md", "x", "rec 1"] {
+            assert_eq!(query(&t, q, "/h"), name_reference(&t, q, "/h"), "query {q:?}");
+        }
+    }
+
+    #[test]
+    fn slash_queries_with_early_cut_match_full_path_scan() {
+        // Thousands of hits under one folder, so the cut kicks in.
+        let mut b = crate::tree::Builder::default();
+        b.push("/h/Work", 1, true);
+        b.push("/h/Work/replays", 2, true);
+        for d in 0..30 {
+            let dir = format!("/h/Work/replays/run{d}");
+            b.push(&dir, (d % 5) as i64, true);
+            for i in 0..150 {
+                let name = ["rec.json", "a.json", "re", "replay-x", "b"][(i + d) % 5];
+                b.push(&format!("{dir}/{i}{name}"), ((i * 13 + d) % 40) as i64, false);
+            }
+        }
+        let t = b.finish();
+        for q in ["replays/", "work/re", "replays/run1", "work/replays/", "/", "s/r", "run1/1re", "plays/run2/"] {
+            assert_eq!(query(&t, q, "/h"), slash_reference(&t, q), "query {q:?}");
+        }
+    }
+
+    #[test]
+    fn slash_queries_match_full_path_scan() {
+        let mut b = crate::tree::Builder::default();
+        let mut m = 0;
+        for d in ["Work", "Work/Curtin", "Work/Curtin/rec", "Work/abab", "Work/abab/ab", "Videos", "Videos/Recordings", "Ünï", "Ünï/ΣΑΣ"] {
+            m += 7;
+            b.push(&format!("/h/{d}"), m % 5, true);
+            for f in ["rec.sh", "a-b.txt", "ba", "curtin.md", "x/y", "ΣΑΣ.md"] {
+                m += 3;
+                b.push(&format!("/h/{d}/{f}"), m % 4, false);
+            }
+        }
+        let t = b.finish();
+        for q in ["work/curtin/", "curtin/", "videos/rec", "ab/ab", "b/a", "work/ab ab", "h/", "/", "rk/cu", "k/c rec", "σας/", "ünï/σ", "/rec", "o/r"] {
+            assert_eq!(query(&t, q, "/h"), slash_reference(&t, q), "query {q:?}");
+        }
     }
 
     #[test]
