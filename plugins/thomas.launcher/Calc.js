@@ -133,7 +133,18 @@ function plain(value) {
   return String(parseFloat(value.toPrecision(12)))
 }
 
+// Each keystroke asks twice (is it a file query? is there an answer row?);
+// the answer for the same text is the same, so the last one is kept.
+var _lastText = null
+var _lastResult = null
 function evaluate(text) {
+  if (text === _lastText) return _lastResult
+  _lastResult = compute(text)
+  _lastText = text
+  return _lastResult
+}
+
+function compute(text) {
   var src = String(text || "").trim().replace(/^=/, "").replace(/=$/, "").trim()
   if (!src) return null
   var tokens = tokenize(src)

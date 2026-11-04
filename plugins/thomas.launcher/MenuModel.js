@@ -724,7 +724,18 @@ function guardLine(id, tag, expression) {
 // `<id>:<w|c>:<0|1>` per line. Speed is the whole point: the menu opens on
 // the last evaluation's answers, so however long this takes is how long a row
 // can contradict the state it describes.
+// Every open re-evaluates the guards, and the script only depends on the items
+// map, which is replaced (never edited for guards) when the menu changes.
+var _guardItems = null
+var _guardText = ""
 function guardScript(items) {
+  if (items && items === _guardItems) return _guardText
+  _guardText = buildGuardScript(items)
+  _guardItems = items || null
+  return _guardText
+}
+
+function buildGuardScript(items) {
   var guards = ""
   var ids = Object.keys(items || {})
 

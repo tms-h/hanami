@@ -4,7 +4,6 @@ import Quickshell.Io
 import Quickshell.Wayland
 import QtQuick
 import QtQuick.Effects
-import QtQuick.Particles
 import qs.Commons
 // Qualified for Color: QtQuick also exports a Color, and in some load contexts it wins.
 import qs.Commons as Commons
@@ -144,8 +143,15 @@ Item {
   // removal), owned by the shell and also used by the standalone launcher.
   // Copied menus get a null shell.appLibrary from omarchy-shell, which left the
   // Apps list empty, so fall back to a private instance of the same library.
-  readonly property var appLibrary: root.shell && root.shell.appLibrary ? root.shell.appLibrary : ownAppLibrary
-  OmarchyServices.AppLibrary { id: ownAppLibrary }
+  // Built only when needed: an unused private copy still ran every desktop-entry
+  // rescan (a bash scan of each .desktop file plus a find over ~9000 icons),
+  // doubling the ~1.8 s of CPU each ~/.claude.json save cost (2026-10-28).
+  readonly property var appLibrary: root.shell && root.shell.appLibrary ? root.shell.appLibrary : ownAppLibrary.item
+  Loader {
+    id: ownAppLibrary
+    active: !(root.shell && root.shell.appLibrary)
+    sourceComponent: Component { OmarchyServices.AppLibrary {} }
+  }
   property bool deleteConfirmOpen: false
   property var deleteTarget: null
   onOpenedChanged: if (opened) {
@@ -157,6 +163,10 @@ Item {
     // are found; the helper re-answers the current search when it lands.
     if (fileHelper.running) fileHelper.write("reindex\n")
     focusProbe.running = true
+    if (root.clipStale) {
+      if (root.activeMenu === "clipboard") root.catchUpClips()
+      else clipCatchUp.restart()
+    }
   } else {
     if (!root.dmenuActive && root.applySerial !== root.requestSerial) root.handBackFocus()
     root.actionsOpen = false
@@ -170,6 +180,9 @@ Item {
       // next open starts empty, on the Recent list.
       root.lastQuery = root.answerOpen || root.applySerial === root.requestSerial ? "" : root.filterText
     }
+    // Preview infos are only good for one open (reset on the next); free them now.
+    root.previewCache = ({})
+    root.prefetched = ({})
     root.saveState()
   }
   // Bound to the central [menu] section in shell.toml via Color.qml.
@@ -876,6 +889,7 @@ Item {
 
   function rebuildDmenuDisplay() {
     displayModel.clear()
+    root.shownRows = null
     root.searchDivider = false
 
     if (root.mode === "input") {
@@ -884,18 +898,20 @@ Item {
     }
 
     var query = root.filterText.trim().toLowerCase()
-    for (var i = 0; i < root.dmenuOptions.length; i++) {
+    var options = root.dmenuOptions
+    var batch = []
+    for (var i = 0; i < options.length; i++) {
       // An option is "<label>", "<glyph>\t<label>", or
       // "<glyph>\t<label>\t<subtext>". The glyph never comes back with the
       // selection; the subtext renders under the label, filters alongside it,
       // and returns with the selection as a stable key for same-named rows.
-      var parts = String(root.dmenuOptions[i] || "").split("\t")
+      var parts = String(options[i] || "").split("\t")
       var icon = parts.length > 1 ? parts.shift() : ""
       var label = parts.shift() || ""
       var detail = parts.join("\t")
       if (query && label.toLowerCase().indexOf(query) < 0
           && detail.toLowerCase().indexOf(query) < 0) continue
-      displayModel.append({
+      batch.push({
         itemId: "dmenu." + i,
         kind: "dmenu",
         icon: icon,
@@ -913,6 +929,7 @@ Item {
         section: ""
       })
     }
+    if (batch.length > 0) displayModel.append(batch)
 
     layoutSerial += 1
 
@@ -938,30 +955,39 @@ Item {
     }
     return true
   }
+  // The plain rows last written into displayModel, index for index (null
+  // when the model was filled another way). Comparing against these skips a
+  // model get() (a wrapper object and a property read per role) for each row.
+  property var shownRows: null
+  // true / false when the last written row answers it; null when only the
+  // model can (a missing value or an object, which the model converts).
+  function sameShown(prev, row) {
+    for (var key in row) {
+      var a = row[key], b = prev[key]
+      if (a === undefined || b === undefined || (a !== null && typeof a === "object")) return null
+      if (a !== b) return false
+    }
+    return true
+  }
   // Updates the list in place: rows that changed are rewritten, the tail is
   // trimmed or appended. Delegates are reused instead of all being destroyed
   // and recreated on every keystroke. Returns whether anything changed.
   function syncRows(rows) {
     var changed = false
     var n = Math.min(rows.length, displayModel.count)
+    var shown = root.shownRows
+    if (!shown || shown.length !== displayModel.count) shown = null
     for (var i = 0; i < n; i++) {
-      if (!root.sameRow(displayModel.get(i), rows[i])) { displayModel.set(i, rows[i]); changed = true }
+      var same = shown ? root.sameShown(shown[i], rows[i]) : null
+      if (same === null) same = root.sameRow(displayModel.get(i), rows[i])
+      if (!same) { displayModel.set(i, rows[i]); changed = true }
     }
     if (displayModel.count > rows.length) { displayModel.remove(rows.length, displayModel.count - rows.length); changed = true }
-    for (var k = n; k < rows.length; k++) { displayModel.append(rows[k]); changed = true }
+    // One insert for the whole tail: each append is a count change, and every
+    // count change re-ran the card-height binding over all rows (O(n²) a keystroke).
+    if (rows.length > n) { displayModel.append(n === 0 ? rows : rows.slice(n)); changed = true }
+    root.shownRows = rows
     return changed
-  }
-  function sameRows(rows) {
-    if (displayModel.count !== rows.length) return false
-    for (var i = 0; i < rows.length; i++) {
-      var cur = displayModel.get(i), row = rows[i]
-      for (var key in row) {
-        var a = row[key], b = cur[key]
-        if (a !== null && typeof a === "object") { if (JSON.stringify(a) !== JSON.stringify(b)) return false }
-        else if (a !== b && !(a === undefined && b === "")) return false
-      }
-    }
-    return true
   }
 
   function rebuildDisplay() {
@@ -970,7 +996,7 @@ Item {
       return
     }
 
-    if (!root.rowsLoaded) { root.resultTotal = 0; displayModel.clear(); return }
+    if (!root.rowsLoaded) { root.resultTotal = 0; displayModel.clear(); root.shownRows = null; return }
 
     var active = root.item(root.activeMenu) ? root.activeMenu : "root"
     root.activeMenu = active
@@ -997,25 +1023,33 @@ Item {
       var used = Recents.scoreMap(root.recents, Date.now())
       var nickKey = root.nicknames[query.toLowerCase()] || ""
 
-      for (var i = 0; i < root.itemOrder.length; i++) {
-        var entry = root.item(root.itemOrder[i])
+      // The same tests as root.matchesQuery / fuzzyScore / searchScore /
+      // displayRow, called straight on MenuModel with the maps read once:
+      // each root.* read in this loop is a property lookup, ~10 per entry.
+      var items = root.items, order = root.itemOrder
+      var whenResults = root.whenResults, checkedResults = root.checkedResults
+      for (var i = 0; i < order.length; i++) {
+        var entry = items[order[i]] || null
         if (!entry || entry.id === "root") continue
-        if (!root.isDescendantOf(entry.id, active)) continue
-        var nick = nickKey !== "" && root.entryKey(entry) === nickKey && root.isVisible(entry)
+        if (!MenuModel.isDescendantOf(items, entry.id, active)) continue
+        var nick = nickKey !== "" && root.entryKey(entry) === nickKey && MenuModel.isVisible(items, order, whenResults, entry)
         var fuzzy = -1
-        if (!nick && !root.matchesQuery(entry, query)) {
-          fuzzy = root.fuzzyScore(entry, query)
+        if (!nick && !(MenuModel.matchesQuery(entry, query, true) && MenuModel.isVisible(items, order, whenResults, entry))) {
+          // Visibility costs more than the score, so it is asked only of hits.
+          var fz = MenuModel.fuzzyScore(items, entry, query, true)
+          fuzzy = fz >= 0 && MenuModel.isVisible(items, order, whenResults, entry) ? fz : -1
           if (fuzzy < 0) continue
         }
 
-        var detail = root.parentPathFor(entry.id)
-        var row = root.displayRow(entry, detail, nick ? -1000000000 : fuzzy >= 0 ? fuzzy : root.searchScore(entry, query))
+        var detail = MenuModel.parentPathFor(items, entry.id)
+        var plain = !nick && fuzzy < 0 ? MenuModel.searchScore(items, entry, query) : null
+        var row = MenuModel.displayRow(items, order, checkedResults, entry, detail, nick ? -1000000000 : fuzzy >= 0 ? fuzzy : plain)
         if (!nick) row.score -= Recents.boost(used[Recents.keyFor(row)])
         // Something used before joins the top group even from a deeper menu,
         // so a frequent app outranks a menu entry it merely shares letters with.
         // Abbreviation and typo hits never join the top group: they sort under
         // every real match, wherever the entry lives.
-        if (fuzzy < 0 && (entry.parent === active || row.score < root.searchScore(entry, query))) currentRows.push(row)
+        if (fuzzy < 0 && (entry.parent === active || row.score < (plain !== null ? plain : MenuModel.searchScore(items, entry, query)))) currentRows.push(row)
         else drilldownRows.push(row)
       }
 
@@ -1030,8 +1064,9 @@ Item {
       if (root.searchDivider) {
         for (var d = 0; d < drilldownRows.length; d++) drilldownRows[d].section = "drilldown"
       }
-      // Open windows that match go on top (Raycast's Switch Windows): Enter
-      // jumps to the one already running instead of starting another.
+      // A window named by its title goes on top (Raycast's Switch Windows):
+      // Enter jumps to it. Typing only the app's name means the app, so Enter
+      // opens it and its windows follow right under the top match.
       var windows = active === "root" ? root.windowRows(query) : []
       if (windows.length > 0) {
         for (var c = 0; c < currentRows.length; c++) if (!currentRows[c].section) currentRows[c].section = "matches"
@@ -1044,7 +1079,17 @@ Item {
         for (var n = list.length - 1; n >= 0; n--) if (list[n].score <= -1000000) { list[n].section = ""; nickRows.unshift(list.splice(n, 1)[0]) }
       }
       if (nickKey) { pullNick(currentRows); pullNick(drilldownRows) }
-      rows = nickRows.concat(root.instantRows(query), windows, currentRows, hint ? [hint] : [], active === "root" ? root.chatRows(query) : [], drilldownRows)
+      var titleWindows = windows.filter(function(w) { return w.byTitle })
+      var appWindows = windows.filter(function(w) { return !w.byTitle })
+      var anchor = currentRows.length > 0 ? currentRows : drilldownRows
+      if (anchor.length === 0) { titleWindows = windows; appWindows = [] }
+      var lead = nickRows.concat(root.instantRows(query), titleWindows)
+      if (appWindows.length > 0) {
+        var top = anchor.shift()
+        top.section = lead.length > 0 ? "matches" : ""
+        lead = lead.concat([top], appWindows)
+      }
+      rows = lead.concat(currentRows, hint ? [hint] : [], active === "root" ? root.chatRows(query) : [], drilldownRows)
       var files = fileQuery ? root.fileRows(fileQuery, root.fileMixedLimit) : []
       if (rows.length > 0 && files.length > 0) {
         for (var f = 0; f < files.length; f++) files[f].section = "files"
@@ -1054,11 +1099,14 @@ Item {
       rows = rows.concat(files)
     } else {
       var recentRows = active === "root" ? root.recentRows() : []
-      for (var j = 0; j < root.itemOrder.length; j++) {
-        var child = root.item(root.itemOrder[j])
+      var menuItems = root.items, menuOrder = root.itemOrder
+      var menuWhen = root.whenResults, menuChecked = root.checkedResults
+      var menuSection = recentRows.length > 0 ? "all" : ""
+      for (var j = 0; j < menuOrder.length; j++) {
+        var child = menuItems[menuOrder[j]] || null
         if (!child || child.parent !== active) continue
-        if (!root.isVisible(child)) continue
-        rows.push(root.displayRow(child, child.description, child.order, recentRows.length > 0 ? "all" : ""))
+        if (!MenuModel.isVisible(menuItems, menuOrder, menuWhen, child)) continue
+        rows.push(MenuModel.displayRow(menuItems, menuOrder, menuChecked, child, child.description, child.order, menuSection))
       }
 
       // DesktopEntries can reorder its values when an application starts.
@@ -1252,7 +1300,12 @@ Item {
 
   // ---------------------------------------------------------- open windows
   property var appsByKey: ({})
+  // Rebuilt on first use after the entries change, never per DesktopEntries
+  // emission: Quickshell re-emits the whole list on every save into $HOME
+  // (~/.claude.json every few seconds with agents running), launcher closed or not.
+  property bool appsByKeyStale: true
   function rebuildWindowApps() {
+    root.appsByKeyStale = false
     var map = ({})
     var entries = DesktopEntries.applications.values || []
     for (var i = 0; i < entries.length; i++) {
@@ -1268,10 +1321,11 @@ Item {
   }
   Connections {
     target: DesktopEntries.applications
-    function onValuesChanged() { root.rebuildWindowApps() }
+    function onValuesChanged() { root.appsByKeyStale = true }
   }
 
   function windowApp(cls) {
+    if (root.appsByKeyStale) root.rebuildWindowApps()
     var c = String(cls || "").toLowerCase()
     // Agent terminals (same art as the Alt+Tab switcher).
     var assets = "file://" + root.omarchyPath + "/shell/plugins/agents/assets/"
@@ -1283,7 +1337,7 @@ Item {
   // Each query word must start a word of the window's app name, class or title.
   function windowRows(query) {
     if (query.length < 2) return []
-    if (Object.keys(root.appsByKey).length === 0) root.rebuildWindowApps()
+    if (root.appsByKeyStale || Object.keys(root.appsByKey).length === 0) root.rebuildWindowApps()
     var terms = query.toLowerCase().split(/\s+/).filter(function(t) { return t })
     var list = Hyprland.toplevels.values || []
     var rows = []
@@ -1295,10 +1349,15 @@ Item {
       if (!cls || ws.indexOf("special") === 0) continue
       var app = root.windowApp(cls)
       var title = String(w.title || "").replace(/^[\u2000-\u2bff\s]+/, "")   // spinner/status glyphs agents put first
-      var words = (app.name + " " + cls + " " + title).toLowerCase().split(/[^a-z0-9]+/)
-      var ok = terms.every(function(t) { return words.some(function(word) { return word.indexOf(t) === 0 }) })
+      var appWords = (app.name + " " + cls).toLowerCase().split(/[^a-z0-9]+/)
+      var titleWords = title.toLowerCase().split(/[^a-z0-9]+/)
+      var starts = function(list, t) { return list.some(function(word) { return word.indexOf(t) === 0 }) }
+      var ok = terms.every(function(t) { return starts(appWords, t) || starts(titleWords, t) })
       if (!ok) continue
       var row = root.instantRow("window", "", title || app.name, (app.name || cls) + (ws ? " · workspace " + ws : ""), "")
+      // Titles usually end in the app's name ("report - Chromium"), so only a
+      // word the app's name doesn't also start counts as naming this window.
+      row.byTitle = terms.some(function(t) { return starts(titleWords, t) && !starts(appWords, t) })
       row.itemId = "window." + w.address
       row.target = String(w.address)
       row.appIcon = app.icon || cls.toLowerCase()
@@ -1703,7 +1762,7 @@ Item {
 
   function saveState() {
     if (!root.stateLoaded) return
-    stateFile.setText(JSON.stringify({
+    var text = JSON.stringify({
       version: 1,
       lastQuery: root.lastQuery,
       restoreAnswer: root.restoreAnswer,
@@ -1715,8 +1774,13 @@ Item {
       petals: root.petalMode,
       nicknames: root.nicknames,
       position: { x: root.dragOffsetX, y: root.dragOffsetY }
-    }) + "\n")
+    }) + "\n"
+    // Every close saves; most closes change nothing, so skip the rewrite.
+    if (text === root.savedStateText) return
+    root.savedStateText = text
+    stateFile.setText(text)
   }
+  property string savedStateText: ""
 
   function loadState(raw) {
     var st = ({})
@@ -1782,17 +1846,35 @@ Item {
   property var clipHistory: []
   readonly property int clipLimit: 200
 
+  // The history file (~500 KB) changes on every copy. While the launcher is
+  // closed a change only marks it stale; it is read again just after the next
+  // open's bloom (or at once when the clipboard list itself is showing).
+  property bool clipStale: false
   FileView {
+    id: clipFile
     path: Quickshell.env("THOMAS_LAUNCHER_CLIPS") || (Quickshell.env("HOME") + "/.local/state/omarchy/clipboard-history.json")
     watchChanges: true
     printErrors: false
-    onFileChanged: reload()
+    onFileChanged: {
+      if (root.opened) reload()
+      else root.clipStale = true
+    }
     onLoaded: {
+      root.clipStale = false
       var parsed = []
       try { parsed = JSON.parse(text() || "[]") } catch (e) { parsed = [] }
       root.clipHistory = Array.isArray(parsed) ? parsed : []
       if (root.opened && root.activeMenu === "clipboard" && !root.answerOpen) root.rebuildDisplay()
     }
+  }
+
+  Timer { id: clipCatchUp; interval: 150; onTriggered: root.catchUpClips() }
+  // `wait`: an action about to read the newest copy blocks on the read.
+  function catchUpClips(wait) {
+    if (!root.clipStale) return
+    root.clipStale = false
+    clipFile.reload()
+    if (wait) clipFile.waitForJob()
   }
 
   function addClipboardItem() {
@@ -1896,6 +1978,7 @@ Item {
   }
   // Runs one mode on a history entry (default: the newest copy).
   function askClipboard(modeId, entry) {
+    root.catchUpClips(true)
     var ctx = root.clipContext(entry || root.clipHistory[0])
     var mode = root.clipAskModes.filter(function(m) { return m.id === modeId })[0]
     if (!mode) return
@@ -2613,6 +2696,7 @@ Item {
   function setActiveMenu(id, pushHistory, fromPointer) {
     panel.freezeCardTop()
     if (!root.item(id)) id = "root"
+    if (id === "clipboard") root.catchUpClips()
     if (pushHistory && id !== root.activeMenu) root.navStack = root.navStack.concat([root.activeMenu])
     root.activeMenu = id
     root.filterText = ""
@@ -2845,7 +2929,49 @@ Item {
   }
 
   // Icon refresh runs after the open animation, not inside the opening frame.
-  Timer { id: iconRefresh; interval: 300; onTriggered: if (root.appLibrary) root.appLibrary.refreshIcons() }
+  // The refresh itself re-reads ~9000 icon paths into JS on this thread and
+  // re-binds every row's icon. Only pay that when the icon files changed:
+  // the same walk piped through cksum in a child process says whether they did.
+  // The first open always refreshes (no checksum yet), as before.
+  Timer {
+    id: iconRefresh
+    interval: 300
+    onTriggered: {
+      if (!root.appLibrary) return
+      if (iconCheck.running) return
+      iconCheck.collected = ""
+      iconCheck.command = ["nice", "-n", "19", "bash", "-c", "{ " + root.iconScanCommand() + "; } | cksum"]
+      iconCheck.running = true
+    }
+  }
+  // The walk AppLibrary.refreshIcons() makes. The live shell hands plugins a
+  // narrow appLibrary API without iconIndexScanCommand(), so this is the same
+  // command (omarchy shell/services/AppLibrary.qml), used only for the checksum.
+  function iconScanCommand() {
+    if (root.appLibrary && typeof root.appLibrary.iconIndexScanCommand === "function") return root.appLibrary.iconIndexScanCommand()
+    return [
+      'dirs="$HOME/.icons $HOME/.local/share/icons";',
+      'IFS=":"; for d in ${XDG_DATA_DIRS:-/usr/local/share:/usr/share}; do dirs="$dirs $d/icons"; done; unset IFS;',
+      'for ext in svg png; do',
+      '  for base in $dirs; do',
+      '    [[ -d $base ]] && find "$base" \\( -path "*/apps/*" -o -path "*/devices/*" \\) -name "*.$ext" 2>/dev/null;',
+      '  done;',
+      '  find /usr/share/pixmaps -maxdepth 1 -name "*.$ext" 2>/dev/null;',
+      'done'
+    ].join(' ')
+  }
+  property string iconSetSum: ""
+  Process {
+    id: iconCheck
+    property string collected: ""
+    stdout: SplitParser { onRead: function(line) { iconCheck.collected += line } }
+    onExited: function(exitCode) {
+      var sum = exitCode === 0 ? iconCheck.collected.trim() : ""
+      if (sum && sum === root.iconSetSum) return
+      root.iconSetSum = sum
+      if (root.appLibrary) root.appLibrary.refreshIcons()
+    }
+  }
   // SUPER+SPACE straight into the shell (Hyprland global shortcut, no process
   // spawn). `omarchy-menu toggle` (IPC) still works for scripts.
   GlobalShortcut {

@@ -17,6 +17,7 @@ mod backdrops;
 mod convert;
 mod files;
 mod preview;
+mod tree;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
