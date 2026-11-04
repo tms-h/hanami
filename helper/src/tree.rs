@@ -52,6 +52,9 @@ pub struct Part {
     origs: String,
     /// (local index, mtime) for the rare mtime beyond u32, in index order.
     big: Vec<(u32, i64)>,
+    /// Bit per local index: removed by a live update (kept-fresh index).
+    /// Empty until the first removal.
+    dead: Vec<u64>,
 }
 
 impl Part {
@@ -76,6 +79,11 @@ impl Part {
         self.names.push_str(&lc);
         self.names.push('\0');
         local
+    }
+
+    #[inline]
+    fn is_dead(&self, local: usize) -> bool {
+        self.dead.get(local / 64).is_some_and(|w| w >> (local % 64) & 1 != 0)
     }
 
     fn shrink(&mut self) {
@@ -104,7 +112,9 @@ impl Part {
             }
             let end = self.name_end(i);
             if at + len <= end {
-                out.push(i as u32);
+                if !self.is_dead(i) {
+                    out.push(i as u32);
+                }
                 // One hit per entry: carry on from the next name.
                 pos = end + 1;
             } else {
@@ -123,6 +133,9 @@ pub struct Table {
     parts: Vec<Part>,
     /// Text before a walk root's name ("/home/thomas/" for ~/.config).
     prefixes: Vec<String>,
+    /// The part live updates append to (made on first use).
+    delta: Option<usize>,
+    dead_count: usize,
 }
 
 #[inline]
@@ -132,18 +145,96 @@ fn split(id: u32) -> (usize, usize) {
 
 impl Table {
     pub fn len(&self) -> usize {
-        self.parts.iter().map(|p| p.nodes.len()).sum()
+        self.parts.iter().map(|p| p.nodes.len()).sum::<usize>() - self.dead_count
     }
 
     /// Bytes held by the index (capacity, not length).
     pub fn bytes(&self) -> usize {
-        self.parts.iter().map(|p| p.nodes.capacity() * 16 + p.names.capacity() + p.origs.capacity() + p.big.capacity() * 16).sum::<usize>()
+        self.parts.iter().map(|p| p.nodes.capacity() * 16 + p.names.capacity() + p.origs.capacity() + p.big.capacity() * 16 + p.dead.capacity() * 8).sum::<usize>()
             + self.prefixes.iter().map(|s| s.capacity()).sum::<usize>()
     }
 
-    /// Every entry id in index order.
+    /// Every live entry id in index order.
     pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
-        self.parts.iter().enumerate().flat_map(|(p, part)| (0..part.nodes.len() as u32).map(move |l| (p as u32) << LOCAL_BITS | l))
+        self.parts.iter().enumerate().flat_map(|(p, part)| {
+            (0..part.nodes.len() as u32).filter(move |&l| !part.is_dead(l as usize)).map(move |l| (p as u32) << LOCAL_BITS | l)
+        })
+    }
+
+    /// Entries removed or added by live updates since the walk (the garbage a
+    /// full walk would reclaim).
+    pub fn churn(&self) -> usize {
+        self.dead_count + self.parts.get(self.delta.unwrap_or(usize::MAX)).map_or(0, |p| p.nodes.len())
+    }
+
+    pub fn alive(&self, id: u32) -> bool {
+        let (p, l) = split(id);
+        self.parts.get(p).is_some_and(|part| l < part.nodes.len() && !part.is_dead(l))
+    }
+
+    /// Change an entry's mtime in place.
+    pub fn set_mtime(&mut self, id: u32, mtime: i64) {
+        let (p, l) = split(id);
+        let part = &mut self.parts[p];
+        let at = part.big.partition_point(|b| (b.0 as usize) < l);
+        let has_big = part.big.get(at).is_some_and(|b| b.0 as usize == l);
+        if (0..BIG as i64).contains(&mtime) {
+            if has_big {
+                part.big.remove(at);
+            }
+            part.nodes[l].mtime = mtime as u32;
+        } else {
+            if has_big {
+                part.big[at].1 = mtime;
+            } else {
+                part.big.insert(at, (l as u32, mtime));
+            }
+            part.nodes[l].mtime = BIG;
+        }
+    }
+
+    /// Mark one entry removed (its subtree is the caller's job).
+    pub fn kill(&mut self, id: u32) {
+        let (p, l) = split(id);
+        let part = &mut self.parts[p];
+        if part.dead.len() <= l / 64 {
+            part.dead.resize(part.nodes.len().div_ceil(64).max(l / 64 + 1), 0);
+        }
+        if part.dead[l / 64] >> (l % 64) & 1 == 0 {
+            part.dead[l / 64] |= 1 << (l % 64);
+            self.dead_count += 1;
+        }
+    }
+
+    /// Add an entry under folder `parent` (None: directly under $HOME, the
+    /// walk's first prefix). Returns its id, or None when ids run out.
+    pub fn add(&mut self, parent: Option<u32>, name: &str, mtime: i64, dir: bool) -> Option<u32> {
+        let p = match self.delta {
+            Some(p) => p,
+            None => {
+                if self.parts.len() >= MAX_PARTS {
+                    return None;
+                }
+                self.parts.push(Part::default());
+                self.delta = Some(self.parts.len() - 1);
+                self.parts.len() - 1
+            }
+        };
+        if self.parts[p].nodes.len() as u32 >= LOCAL {
+            return None;
+        }
+        let local = self.parts[p].push(parent.unwrap_or(PREFIX), name, mtime, dir);
+        Some((p as u32) << LOCAL_BITS | local)
+    }
+
+    /// The parent folder id (None for $HOME, the first prefix) of a live
+    /// entry, or Err for the other walk roots (~/.config...).
+    pub fn parent_key(&self, id: u32) -> Result<Option<u32>, ()> {
+        match self.parent(id) {
+            Ok(p) => Ok(Some(p)),
+            Err(0) => Ok(None),
+            Err(_) => Err(()),
+        }
     }
 
     #[inline]
@@ -278,6 +369,27 @@ impl Table {
 
     pub fn name_orig_pub(&self, id: u32) -> &str {
         self.name_orig(id)
+    }
+}
+
+/// A set of entry ids as one bit per entry: O(1) membership for passes over
+/// the whole index (no hashing per entry).
+pub struct IdSet {
+    bits: Vec<Vec<u64>>,
+}
+
+impl IdSet {
+    pub fn new(t: &Table) -> Self {
+        IdSet { bits: t.parts.iter().map(|p| vec![0; p.nodes.len().div_ceil(64)]).collect() }
+    }
+    pub fn insert(&mut self, id: u32) {
+        let (p, l) = split(id);
+        self.bits[p][l / 64] |= 1 << (l % 64);
+    }
+    #[inline]
+    pub fn contains(&self, id: u32) -> bool {
+        let (p, l) = split(id);
+        self.bits.get(p).and_then(|b| b.get(l / 64)).is_some_and(|w| w >> (l % 64) & 1 != 0)
     }
 }
 
@@ -422,7 +534,7 @@ impl Builder {
     }
     pub fn finish(mut self) -> Table {
         self.part.shrink();
-        Table { parts: vec![self.part], prefixes: self.prefixes }
+        Table { parts: vec![self.part], prefixes: self.prefixes, ..Default::default() }
     }
 }
 
@@ -537,7 +649,7 @@ pub fn walk_into_table(walker: ignore::WalkParallel, home: &Path) -> Table {
     let mut prefixes = prefixes.into_inner().unwrap();
     prefixes.shrink_to_fit();
     let parts = done.into_inner().unwrap().into_iter().map(Option::unwrap_or_default).collect();
-    Table { parts, prefixes }
+    Table { parts, prefixes, ..Default::default() }
 }
 
 #[cfg(test)]
