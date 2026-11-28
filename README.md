@@ -2,9 +2,31 @@
 
 A Raycast-style launcher for the [Omarchy](https://github.com/basecamp/omarchy) shell (Quickshell), with a little anime flavour: a scenery band behind the search bar, a chibi Ganyu who reacts as you type, and petals drifting while it is open.
 
-![hanami](docs/screenshot.png)
+![hanami open on an empty search: the Green aurora band behind the search bar, Ganyu peeking over the card with a speech bubble, petals around it](https://github.com/tms-h/hanami/releases/download/readme-assets/hero.png)
 
-*The screenshot uses a generated gradient in place of the band art and leaves out the character art, which is not part of this repository.*
+Shown over the wallpaper of Omarchy's Everforest theme, with the art that `launcher-helper fetch-art` installs. The art is not in this repository; see [Art and credits](#art-and-credits).
+
+## A quick tour
+
+Type `/` to search files. The selected file gets a preview: here, JSON highlighted in the theme's colours.
+
+![File search for /thomas.launcher/ with backdrops.json selected and its contents shown in the preview pane](https://github.com/tms-h/hanami/releases/download/readme-assets/preview.png)
+
+`Ctrl+K` opens the actions for the selected row; the list behind it dims.
+
+![The Ctrl+K panel for backdrops.json: open, show in folder, open with, open in editor, open terminal here, copy path, copy name, copy file, move to trash](https://github.com/tms-h/hanami/releases/download/readme-assets/actions.png)
+
+Conversions, time zones and web searches each answer in one row. Enter copies the answer or runs the search.
+
+![The search 100 aud in hkd answered in one row as HK$ 520.60, with the rate and its date](https://github.com/tms-h/hanami/releases/download/readme-assets/conv.png)
+
+A question ending in `?`, or Tab, asks Claude, and the answer renders in the card.
+
+![An answer in the card with a highlighted bash command; Ganyu in her happy pose says done](https://github.com/tms-h/hanami/releases/download/readme-assets/answered.png)
+
+Ganyu reacts to what you do, and her speech bubble says what the launcher is doing.
+
+![Ganyu's five moods with their speech bubbles: ready, typing, no results, thinking, answered](https://github.com/tms-h/hanami/releases/download/readme-assets/moods.png)
 
 ## Features
 
@@ -76,7 +98,11 @@ Currency rates: [Rates By Exchange Rate API](https://www.exchangerate-api.com) (
 
 ## Art and credits
 
-The pictures are other people's work, so they are **not** in this repository. `launcher-helper fetch-art <plugin-dir>` downloads them from Danbooru by post id (about one request a second) and rebuilds the exact files the launcher loads:
+The character art and the scenery bands are other artists' work. They are not in this repository and not covered by its licence. The pictures in this README show that art, so they are other artists' work too. They are hosted on the [readme-assets release](https://github.com/tms-h/hanami/releases/tag/readme-assets), not in the source, and its licence does not cover them either.
+
+![The three Ganyu poses (idle, thinking, happy) and the eight scenery bands with their titles](https://github.com/tms-h/hanami/releases/download/readme-assets/art.png)
+
+`launcher-helper fetch-art <plugin-dir>` downloads the art from Danbooru by post id (about one request a second) and rebuilds the exact files the launcher loads:
 
 | File | Source | Artist |
 |---|---|---|
@@ -87,12 +113,14 @@ The pictures are other people's work, so they are **not** in this repository. `l
 | `backdrops/10970684.jpg` Aurora moon | [#10970684](https://danbooru.donmai.us/posts/10970684) | aenamiart |
 | `backdrops/10950403.jpg` Green aurora | [#10950403](https://danbooru.donmai.us/posts/10950403) | aenamiart |
 | `backdrops/10951583.jpg` Valley sunset | [#10951583](https://danbooru.donmai.us/posts/10951583) | aenamiart |
-| `backdrops/10951730.jpg` | [#10951730](https://danbooru.donmai.us/posts/10951730) | aenamiart |
-| `backdrops/10970614.jpg` | [#10970614](https://danbooru.donmai.us/posts/10970614) | aenamiart |
+| `backdrops/10951730.jpg` City sunset | [#10951730](https://danbooru.donmai.us/posts/10951730) | aenamiart |
+| `backdrops/10970614.jpg` Night lake | [#10970614](https://danbooru.donmai.us/posts/10970614) | aenamiart |
 | `backdrops/10769998.jpg` Snow night | [#10769998](https://danbooru.donmai.us/posts/10769998) | aenamiart |
-| `backdrops/6736894.jpg` | [#6736894](https://danbooru.donmai.us/posts/6736894) | aenamiart |
+| `backdrops/6736894.jpg` Power-line dusk | [#6736894](https://danbooru.donmai.us/posts/6736894) | aenamiart |
 
 Titles and post links for the bands are also in `plugins/thomas.launcher/backdrops/backdrops.json`. Without the art the launcher still works: no band, no Ganyu.
+
+The wallpaper in the screenshots is `1-tree-tops` from Omarchy's Everforest theme.
 
 ## Development
 
